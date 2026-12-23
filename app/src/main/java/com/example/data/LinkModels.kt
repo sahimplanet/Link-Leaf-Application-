@@ -44,6 +44,12 @@ data class ProfileUpdateRequest(
     val location: String? = null,
     val theme: String? = null,
     @Json(name = "button_style") val buttonStyle: String? = null,
+    @Json(name = "ceo_tag_enabled") val ceoTagEnabled: Boolean? = null,
+    @Json(name = "ceo_title") val ceoTitle: String? = null,
+    @Json(name = "ceo_relation") val ceoRelation: String? = null,
+    @Json(name = "ceo_company") val ceoCompany: String? = null,
+    @Json(name = "verification_requested") val verificationRequested: Boolean? = null,
+    @Json(name = "verification_note") val verificationNote: String? = null,
 )
 
 /**
@@ -157,6 +163,16 @@ data class SupabasePkceRequest(
 )
 
 @JsonClass(generateAdapter = true)
+data class SupabaseRefreshRequest(
+    @Json(name = "refresh_token") val refreshToken: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class SupabaseLinkIdentityResponse(
+    val url: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
 data class SupabaseAuthResponse(
     @Json(name = "access_token") val accessToken: String? = null,
     @Json(name = "refresh_token") val refreshToken: String? = null,
@@ -164,6 +180,28 @@ data class SupabaseAuthResponse(
     val user: SupabaseUserDto? = null,
     val msg: String? = null,
     @Json(name = "error_description") val errorDescription: String? = null,
+)
+
+sealed class RemoteSyncResult {
+    data object Synced : RemoteSyncResult()
+    data object LocalOnly : RemoteSyncResult()
+    data class PartialSync(val notice: String) : RemoteSyncResult()
+    data class Failed(val error: String) : RemoteSyncResult()
+}
+
+data class SessionHydrationSummary(
+    val pulledLinks: Int,
+    val remoteAvatarUrl: String? = null,
+    val bio: String? = null,
+    val location: String? = null,
+    val verified: Boolean? = null,
+    val ceoTagEnabled: Boolean? = null,
+    val roleType: String? = null,
+    val companyName: String? = null,
+    val verificationRequested: Boolean? = null,
+    val verificationNote: String? = null,
+    val themeId: String? = null,
+    val buttonShapeId: String? = null,
 )
 
 sealed class AuthUiState {
@@ -174,7 +212,11 @@ sealed class AuthUiState {
 }
 
 sealed class SignUpOutcome {
-    data class SignedIn(val identifier: String, val pulledLinks: Int) : SignUpOutcome()
+    data class SignedIn(
+        val identifier: String,
+        val pulledLinks: Int,
+        val hydration: SessionHydrationSummary? = null,
+    ) : SignUpOutcome()
     data class ConfirmationRequired(val email: String) : SignUpOutcome()
 }
 
@@ -301,15 +343,24 @@ data class FeedSettings(
     val authUserId: String? = null,
     val authEmail: String? = null,
     val authAccessToken: String? = null,
+    val authRefreshToken: String? = null,
     val username: String? = null,
     val lastSyncedEpochMillis: Long? = null,
     val lastSyncStatus: String? = null,
 ) {
+    val supabaseConfigError: String?
+        get() = when {
+            supabaseUrl.isBlank() || supabaseUrl.contains("your-project-ref") ->
+                "NEXT_PUBLIC_SUPABASE_URL is missing in AI Studio Secrets."
+            !supabaseUrl.startsWith("https://") ->
+                "NEXT_PUBLIC_SUPABASE_URL must be your Supabase project URL (https://<project-ref>.supabase.co) — it currently holds a non-URL value."
+            supabasePublishableKey.isBlank() || supabasePublishableKey.contains("your-key-here") || supabasePublishableKey.length <= 20 ->
+                "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY is missing or invalid in AI Studio Secrets."
+            else -> null
+        }
+
     val isSupabaseConfigured: Boolean
-        get() = supabaseUrl.startsWith("https://") &&
-            !supabaseUrl.contains("your-project-ref") &&
-            supabasePublishableKey.length > 20 &&
-            !supabasePublishableKey.contains("your-key-here")
+        get() = supabaseConfigError == null
 
     val isAuthenticated: Boolean
         get() = !authAccessToken.isNullOrBlank() && !authUserId.isNullOrBlank()

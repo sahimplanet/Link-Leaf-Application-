@@ -26,16 +26,21 @@ class FeedSettingsStore(context: Context) {
         val defaultSupabaseUrl = cleanPlaceholder(BuildConfig.NEXT_PUBLIC_SUPABASE_URL, "your-project-ref")
         val defaultSupabaseKey = cleanPlaceholder(BuildConfig.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY, "your-key-here")
 
+        val storedBackend = prefs.getString(KEY_BACKEND_URL, null)?.takeIf { it.isNotBlank() }
+        val storedSupabaseUrl = prefs.getString(KEY_SUPABASE_URL, null)?.takeIf { it.isNotBlank() }
+        val storedSupabaseKey = prefs.getString(KEY_SUPABASE_KEY, null)?.takeIf { it.isNotBlank() }
+
         return FeedSettings(
             feedTitle = prefs.getString(KEY_FEED_TITLE, "My Link Feed") ?: "My Link Feed",
             feedVersion = prefs.getInt(KEY_FEED_VERSION, 1),
             avatarEmoji = prefs.getString(KEY_AVATAR_EMOJI, "🌿") ?: "🌿",
-            backendBaseUrl = prefs.getString(KEY_BACKEND_URL, defaultSiteUrl) ?: defaultSiteUrl,
-            supabaseUrl = prefs.getString(KEY_SUPABASE_URL, defaultSupabaseUrl) ?: defaultSupabaseUrl,
-            supabasePublishableKey = prefs.getString(KEY_SUPABASE_KEY, defaultSupabaseKey) ?: defaultSupabaseKey,
+            backendBaseUrl = storedBackend ?: defaultSiteUrl,
+            supabaseUrl = storedSupabaseUrl ?: defaultSupabaseUrl,
+            supabasePublishableKey = storedSupabaseKey ?: defaultSupabaseKey,
             authUserId = prefs.getString(KEY_AUTH_USER_ID, null),
             authEmail = prefs.getString(KEY_AUTH_EMAIL, null),
             authAccessToken = prefs.getString(KEY_AUTH_ACCESS_TOKEN, null),
+            authRefreshToken = prefs.getString(KEY_AUTH_REFRESH_TOKEN, null),
             username = prefs.getString(KEY_USERNAME, null),
             lastSyncedEpochMillis = if (lastSynced >= 0L) lastSynced else null,
             lastSyncStatus = prefs.getString(KEY_LAST_SYNC_STATUS, null),

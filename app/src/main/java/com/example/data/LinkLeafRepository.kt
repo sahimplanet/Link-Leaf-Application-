@@ -6,7 +6,9 @@ import com.example.data.local.FeedSettingsStore
 import com.example.data.local.LinkDao
 import com.example.data.local.LinkEntity
 import com.example.data.remote.LinkLeafApiFactory
+import com.example.data.remote.SupabaseApiService
 import kotlinx.coroutines.Dispatchers
+import retrofit2.Response
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
@@ -37,34 +39,64 @@ class LinkLeafRepository(
 
     private val feedAdapter = LinkLeafApiFactory.moshi.adapter(FeedDto::class.java).indent("  ")
 
-    suspend fun saveLink(item: LinkItem) = withContext(Dispatchers.IO) {
+    suspend fun saveLink(item: LinkItem): RemoteSyncResult = withContext(Dispatchers.IO) {
         linkDao.upsertLink(LinkEntity.fromDomain(item))
         val current = settingsStore.settings.value
-        if (current.isSupabaseConfigured && current.isAuthenticated) {
-            val userId = current.authUserId!!
-            val api = LinkLeafApiFactory.createSupabaseApi(current.supabaseUrl)
-            runCatching {
+        if (!current.isSupabaseConfigured || !current.isAuthenticated) {
+            return@withContext RemoteSyncResult.LocalOnly
+        }
+        val userId = current.authUserId ?: return@withContext RemoteSyncResult.LocalOnly
+        return@withContext runCatching {
+            val res = executeWithAuthRetry { cfg, api, bearer ->
                 api.upsertLinks(
-                    apiKey = current.supabasePublishableKey,
-                    bearerToken = "Bearer ${current.authAccessToken}",
+                    apiKey = cfg.supabasePublishableKey,
+                    bearerToken = bearer,
                     rows = listOf(item.toSupabaseRow(userId)),
                 )
+            } ?: return@runCatching RemoteSyncResult.LocalOnly
+            if (res.isSuccessful) {
+                RemoteSyncResult.Synced
+            } else {
+                val errBody = res.errorBody()?.string().orEmpty()
+                val detail = parseSupabaseError(errBody, res.code(), res.message())
+                if (res.code() == 401) {
+                    RemoteSyncResult.Failed("Session expired (HTTP 401). Please sign in again.")
+                } else {
+                    RemoteSyncResult.Failed("Supabase HTTP ${res.code()}: $detail")
+                }
             }
+        }.getOrElse { err ->
+            RemoteSyncResult.Failed(err.localizedMessage ?: "Network error while saving link.")
         }
     }
 
-    suspend fun deleteLink(id: String) = withContext(Dispatchers.IO) {
+    suspend fun deleteLink(id: String): RemoteSyncResult = withContext(Dispatchers.IO) {
         linkDao.deleteById(id)
         val current = settingsStore.settings.value
-        if (current.isSupabaseConfigured && current.isAuthenticated) {
-            runCatching {
-                val api = LinkLeafApiFactory.createSupabaseApi(current.supabaseUrl)
+        if (!current.isSupabaseConfigured || !current.isAuthenticated) {
+            return@withContext RemoteSyncResult.LocalOnly
+        }
+        return@withContext runCatching {
+            val res = executeWithAuthRetry { cfg, api, bearer ->
                 api.deleteLink(
-                    apiKey = current.supabasePublishableKey,
-                    bearerToken = "Bearer ${current.authAccessToken}",
+                    apiKey = cfg.supabasePublishableKey,
+                    bearerToken = bearer,
                     idFilter = "eq.$id",
                 )
+            } ?: return@runCatching RemoteSyncResult.LocalOnly
+            if (res.isSuccessful) {
+                RemoteSyncResult.Synced
+            } else {
+                val errBody = res.errorBody()?.string().orEmpty()
+                val detail = parseSupabaseError(errBody, res.code(), res.message())
+                if (res.code() == 401) {
+                    RemoteSyncResult.Failed("Session expired (HTTP 401). Please sign in again.")
+                } else {
+                    RemoteSyncResult.Failed("Supabase HTTP ${res.code()}: $detail")
+                }
             }
+        }.getOrElse { err ->
+            RemoteSyncResult.Failed(err.localizedMessage ?: "Network error while deleting link.")
         }
     }
 
@@ -72,19 +104,27 @@ class LinkLeafRepository(
         linkDao.deleteAll()
     }
 
-    suspend fun updateProfile(feedTitle: String, avatarEmoji: String) = withContext(Dispatchers.IO) {
+    suspend fun updateProfile(feedTitle: String, avatarEmoji: String): RemoteSyncResult = withContext(Dispatchers.IO) {
         settingsStore.updateProfile(feedTitle, avatarEmoji)
         val current = settingsStore.settings.value
-        if (current.isSupabaseConfigured && current.isAuthenticated) {
-            val api = LinkLeafApiFactory.createSupabaseApi(current.supabaseUrl)
-            runCatching {
+        if (!current.isSupabaseConfigured || !current.isAuthenticated) {
+            return@withContext RemoteSyncResult.LocalOnly
+        }
+        return@withContext runCatching {
+            val res = executeWithAuthRetry { cfg, api, bearer ->
                 api.updateProfile(
-                    apiKey = current.supabasePublishableKey,
-                    bearerToken = "Bearer ${current.authAccessToken}",
-                    idFilter = "eq.${current.authUserId}",
+                    apiKey = cfg.supabasePublishableKey,
+                    bearerToken = bearer,
+                    idFilter = "eq.${cfg.authUserId}",
                     body = ProfileUpdateRequest(displayName = feedTitle.trim().take(60)),
                 )
-            }
+            } ?: return@runCatching RemoteSyncResult.LocalOnly
+            if (res.isSuccessful) RemoteSyncResult.Synced
+            else RemoteSyncResult.Failed(
+                "Supabase HTTP ${res.code()}: ${parseSupabaseError(res.errorBody()?.string().orEmpty(), res.code(), res.message())}",
+            )
+        }.getOrElse { err ->
+            RemoteSyncResult.Failed(err.localizedMessage ?: "Network error while saving profile.")
         }
     }
 
@@ -96,11 +136,11 @@ class LinkLeafRepository(
         settingsStore.updateBackendUrl(url)
     }
 
-    suspend fun signInSupabase(email: String, password: String): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun signInSupabase(email: String, password: String): Result<Pair<String, SessionHydrationSummary>> = withContext(Dispatchers.IO) {
         runCatching {
             val current = settingsStore.settings.value
             check(current.isSupabaseConfigured) {
-                "Supabase is not configured yet. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in AI Studio Secrets."
+                current.supabaseConfigError ?: "Supabase is not configured yet. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in AI Studio Secrets."
             }
             val api = LinkLeafApiFactory.createSupabaseApi(current.supabaseUrl)
             val res = api.signInWithPassword(
@@ -109,13 +149,13 @@ class LinkLeafRepository(
             )
             if (!res.isSuccessful) {
                 val errBody = res.errorBody()?.string().orEmpty()
-                throw IllegalStateException(parseAuthError(errBody, res.code(), res.message()))
+                throw IllegalStateException(parseSupabaseError(errBody, res.code(), res.message()))
             }
             val body = res.body() ?: throw IllegalStateException("Empty sign-in response.")
             val token = body.accessToken
                 ?: throw IllegalStateException(body.errorDescription ?: body.msg ?: "Missing access token.")
             val user = body.user ?: throw IllegalStateException("Missing user payload.")
-            hydrateSessionAndPullLinks(
+            val hydration = hydrateSessionAndPullLinks(
                 supabaseUrl = current.supabaseUrl,
                 apiKey = current.supabasePublishableKey,
                 accessToken = token,
@@ -123,7 +163,7 @@ class LinkLeafRepository(
                 userId = user.id,
                 email = user.email,
             )
-            user.email ?: user.id
+            (user.email ?: user.id) to hydration
         }
     }
 
@@ -136,7 +176,7 @@ class LinkLeafRepository(
         runCatching {
             val current = settingsStore.settings.value
             check(current.isSupabaseConfigured) {
-                "Supabase is not configured yet. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in AI Studio Secrets."
+                current.supabaseConfigError ?: "Supabase is not configured yet. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in AI Studio Secrets."
             }
             val cleanedHandle = LinkLeafValidation.normalizeUsername(username)
             val formatErr = LinkLeafValidation.validateUsernameFormat(cleanedHandle)
@@ -168,7 +208,7 @@ class LinkLeafRepository(
             val token = body.accessToken
             val user = body.user
             if (!token.isNullOrBlank() && user != null) {
-                val count = hydrateSessionAndPullLinks(
+                val hydration = hydrateSessionAndPullLinks(
                     supabaseUrl = current.supabaseUrl,
                     apiKey = current.supabasePublishableKey,
                     accessToken = token,
@@ -178,7 +218,7 @@ class LinkLeafRepository(
                     fallbackUsername = cleanedHandle,
                     fallbackDisplayName = cleanDisplay,
                 )
-                SignUpOutcome.SignedIn(user.email ?: email.trim(), count)
+                SignUpOutcome.SignedIn(user.email ?: email.trim(), hydration.pulledLinks, hydration)
             } else {
                 SignUpOutcome.ConfirmationRequired(email.trim())
             }
@@ -193,7 +233,7 @@ class LinkLeafRepository(
         return runCatching {
             val current = settingsStore.settings.value
             check(current.isSupabaseConfigured) {
-                "Supabase is not configured yet. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in AI Studio Secrets, and enable Google in Supabase Auth."
+                current.supabaseConfigError ?: "Supabase is not configured yet. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in AI Studio Secrets, and enable Google in Supabase Auth."
             }
             val verifier = generatePkceVerifier()
             val challenge = computePkceChallenge(verifier)
@@ -206,7 +246,49 @@ class LinkLeafRepository(
         }
     }
 
-    suspend fun completeGoogleOAuthCallback(callbackUri: Uri): Result<String> = withContext(Dispatchers.IO) {
+    /**
+     * Calls Supabase Manual Identity Linking (`GET /auth/v1/user/identities/authorize`,
+     * equivalent to `supabase.auth.linkIdentity({ provider: 'google' })`).
+     * Requires an active authenticated session JWT; returns the Google authorize URL to open.
+     */
+    suspend fun linkGoogleIdentity(redirectUri: String = OAUTH_REDIRECT_URI): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val current = settingsStore.settings.value
+            check(current.isSupabaseConfigured) {
+                current.supabaseConfigError ?: "Supabase is not configured yet. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in AI Studio Secrets."
+            }
+            check(current.isAuthenticated) {
+                "Sign in first to link Google to your existing account."
+            }
+            val verifier = generatePkceVerifier()
+            val challenge = computePkceChallenge(verifier)
+            settingsStore.savePendingPkceVerifier(verifier)
+
+            val res = executeWithAuthRetry { cfg, api, bearer ->
+                api.linkIdentity(
+                    apiKey = cfg.supabasePublishableKey,
+                    bearerToken = bearer,
+                    provider = "google",
+                    redirectTo = redirectUri,
+                    codeChallenge = challenge,
+                    codeChallengeMethod = "s256",
+                    skipHttpRedirect = true,
+                )
+            } ?: throw IllegalStateException("Sign in first to link Google to your existing account.")
+
+            if (!res.isSuccessful) {
+                val errBody = res.errorBody()?.string().orEmpty()
+                val detail = parseSupabaseError(errBody, res.code(), res.message())
+                throw IllegalStateException("Supabase HTTP ${res.code()}: $detail")
+            }
+
+            val authorizeUrl = res.body()?.url?.takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("Supabase did not return a Google authorization URL. Enable manual linking in Supabase Auth settings.")
+            authorizeUrl
+        }
+    }
+
+    suspend fun completeGoogleOAuthCallback(callbackUri: Uri): Result<Pair<String, SessionHydrationSummary>> = withContext(Dispatchers.IO) {
         runCatching {
             val current = settingsStore.settings.value
             check(current.isSupabaseConfigured) {
@@ -233,7 +315,7 @@ class LinkLeafRepository(
                 )
                 if (!tokenRes.isSuccessful) {
                     val err = tokenRes.errorBody()?.string().orEmpty()
-                    throw IllegalStateException(parseAuthError(err, tokenRes.code(), tokenRes.message()))
+                    throw IllegalStateException(parseSupabaseError(err, tokenRes.code(), tokenRes.message()))
                 }
                 val body = tokenRes.body() ?: throw IllegalStateException("Empty Google OAuth token response.")
                 Triple(
@@ -261,7 +343,7 @@ class LinkLeafRepository(
                 userRes.body()!!
             }
 
-            hydrateSessionAndPullLinks(
+            val hydration = hydrateSessionAndPullLinks(
                 supabaseUrl = current.supabaseUrl,
                 apiKey = current.supabasePublishableKey,
                 accessToken = accessToken,
@@ -269,7 +351,7 @@ class LinkLeafRepository(
                 userId = user.id,
                 email = user.email,
             )
-            user.email ?: user.id
+            (user.email ?: user.id) to hydration
         }
     }
 
@@ -282,7 +364,7 @@ class LinkLeafRepository(
         email: String?,
         fallbackUsername: String? = null,
         fallbackDisplayName: String? = null,
-    ): Int {
+    ): SessionHydrationSummary {
         val api = LinkLeafApiFactory.createSupabaseApi(supabaseUrl)
         val bearer = "Bearer $accessToken"
         val profile = runCatching {
@@ -318,7 +400,20 @@ class LinkLeafRepository(
             linkDao.upsertAll(entities)
         }
         settingsStore.recordSyncResult(System.currentTimeMillis(), "Signed in and synced ${entities.size} link(s).")
-        return entities.size
+        return SessionHydrationSummary(
+            pulledLinks = entities.size,
+            remoteAvatarUrl = profile?.avatarUrl?.takeIf { it.isNotBlank() },
+            bio = profile?.bio,
+            location = profile?.location,
+            verified = profile?.verified,
+            ceoTagEnabled = profile?.ceoTagEnabled,
+            roleType = profile?.ceoTitle?.takeIf { it.isNotBlank() } ?: profile?.ceoRelation?.takeIf { it.isNotBlank() },
+            companyName = profile?.ceoCompany,
+            verificationRequested = profile?.verificationRequested,
+            verificationNote = profile?.verificationNote,
+            themeId = profile?.theme?.takeIf { it.isNotBlank() },
+            buttonShapeId = profile?.buttonStyle?.takeIf { it.isNotBlank() },
+        )
     }
 
     suspend fun signOutSupabase(): Result<Unit> = withContext(Dispatchers.IO) {
@@ -344,15 +439,16 @@ class LinkLeafRepository(
             val trimmed = rawUrl.trim()
 
             if (current.isSupabaseConfigured && current.isAuthenticated) {
-                val api = LinkLeafApiFactory.createSupabaseApi(current.supabaseUrl)
-                val bearer = "Bearer ${current.authAccessToken}"
-                val response = api.getLinks(
-                    apiKey = current.supabasePublishableKey,
-                    bearerToken = bearer,
-                    userIdFilter = "eq.${current.authUserId}",
-                )
+                val response = executeWithAuthRetry { cfg, api, bearer ->
+                    api.getLinks(
+                        apiKey = cfg.supabasePublishableKey,
+                        bearerToken = bearer,
+                        userIdFilter = "eq.${cfg.authUserId}",
+                    )
+                } ?: throw IllegalStateException("Session is not authenticated.")
                 if (!response.isSuccessful) {
-                    throw IllegalStateException("Supabase HTTP ${response.code()}: ${response.message().ifBlank { "Request failed" }}")
+                    val errBody = response.errorBody()?.string().orEmpty()
+                    throw IllegalStateException("Supabase HTTP ${response.code()}: ${parseSupabaseError(errBody, response.code(), response.message())}")
                 }
                 val rows = response.body().orEmpty()
                 val existingById = linkDao.getAllLinksOnce().associateBy { it.id }
@@ -452,13 +548,16 @@ class LinkLeafRepository(
                 settingsStore.recordSyncResult(System.currentTimeMillis(), "No local links to push.")
                 return@runCatching 0
             }
-            val response = api.upsertLinks(
-                apiKey = current.supabasePublishableKey,
-                bearerToken = "Bearer ${current.authAccessToken}",
-                rows = rows,
-            )
+            val response = executeWithAuthRetry { cfg, api, bearer ->
+                api.upsertLinks(
+                    apiKey = cfg.supabasePublishableKey,
+                    bearerToken = bearer,
+                    rows = rows,
+                )
+            } ?: throw IllegalStateException("Sign in to your Linkleaf Supabase account first.")
             if (!response.isSuccessful) {
-                throw IllegalStateException("Supabase HTTP ${response.code()}: ${response.errorBody()?.string().orEmpty().ifBlank { response.message() }}")
+                val errBody = response.errorBody()?.string().orEmpty()
+                throw IllegalStateException("Supabase HTTP ${response.code()}: ${parseSupabaseError(errBody, response.code(), response.message())}")
             }
             val count = response.body()?.size ?: rows.size
             settingsStore.recordSyncResult(System.currentTimeMillis(), "Pushed $count link(s) to Supabase.")
@@ -609,12 +708,74 @@ class LinkLeafRepository(
         }
     }
 
-    private fun parseAuthError(rawBody: String, code: Int, fallback: String): String {
-        val jsonHint = listOf("msg", "error_description", "message", "error")
-            .firstNotNullOfOrNull { key ->
-                Regex(""""$key"\s*:\s*"([^"]+)"""").find(rawBody)?.groupValues?.getOrNull(1)
-            }
-        return jsonHint ?: fallback.ifBlank { "HTTP $code authentication error." }
+    private fun parseAuthError(rawBody: String, code: Int, fallback: String): String =
+        parseSupabaseError(rawBody, code, fallback)
+
+    private fun parseSupabaseError(rawBody: String, code: Int, fallback: String): String {
+        fun extract(key: String): String? =
+            Regex(""""$key"\s*:\s*"([^"]+)"""").find(rawBody)?.groupValues?.getOrNull(1)?.trim()
+
+        val errCode = extract("code")?.takeIf { it.isNotBlank() }
+        val message = listOf("message", "msg", "error_description", "error")
+            .firstNotNullOfOrNull { extract(it)?.takeIf { v -> v.isNotBlank() } }
+        val details = extract("details")?.takeIf { it.isNotBlank() && it != "null" }
+        val hint = extract("hint")?.takeIf { it.isNotBlank() && it != "null" }
+
+        val parts = buildList {
+            if (!message.isNullOrBlank()) add(message)
+            if (!errCode.isNullOrBlank() && (message == null || !message.contains(errCode))) add("[$errCode]")
+            if (!details.isNullOrBlank()) add(details)
+            if (!hint.isNullOrBlank()) add("Hint: $hint")
+        }
+        return if (parts.isNotEmpty()) parts.joinToString(" • ")
+        else fallback.ifBlank { "HTTP $code error." }
+    }
+
+    private fun isMissingColumnError(code: Int, rawBody: String): Boolean {
+        if (code != 400 && code != 404) return false
+        val lower = rawBody.lowercase()
+        return lower.contains("pgrst204") ||
+            lower.contains("42703") ||
+            (lower.contains("column") && (lower.contains("does not exist") || lower.contains("schema cache") || lower.contains("could not find")))
+    }
+
+    private suspend fun refreshAccessToken(): Boolean {
+        val current = settingsStore.settings.value
+        val refresh = current.authRefreshToken?.takeIf { it.isNotBlank() } ?: return false
+        val userId = current.authUserId?.takeIf { it.isNotBlank() } ?: return false
+        if (!current.isSupabaseConfigured) return false
+        return runCatching {
+            val api = LinkLeafApiFactory.createSupabaseApi(current.supabaseUrl)
+            val res = api.refreshSession(
+                apiKey = current.supabasePublishableKey,
+                body = SupabaseRefreshRequest(refreshToken = refresh),
+            )
+            if (!res.isSuccessful) return@runCatching false
+            val body = res.body() ?: return@runCatching false
+            val newAccess = body.accessToken?.takeIf { it.isNotBlank() } ?: return@runCatching false
+            settingsStore.saveAuthSession(
+                userId = body.user?.id ?: userId,
+                email = body.user?.email ?: current.authEmail,
+                accessToken = newAccess,
+                refreshToken = body.refreshToken?.takeIf { it.isNotBlank() } ?: refresh,
+                username = current.username,
+            )
+            true
+        }.getOrDefault(false)
+    }
+
+    private suspend fun <T> executeWithAuthRetry(
+        block: suspend (cfg: FeedSettings, api: SupabaseApiService, bearer: String) -> Response<T>,
+    ): Response<T>? {
+        val initial = settingsStore.settings.value
+        if (!initial.isSupabaseConfigured || !initial.isAuthenticated) return null
+        val api = LinkLeafApiFactory.createSupabaseApi(initial.supabaseUrl)
+        val first = block(initial, api, "Bearer ${initial.authAccessToken}")
+        if (first.code() != 401) return first
+        if (!refreshAccessToken()) return first
+        val refreshed = settingsStore.settings.value
+        val refreshedApi = LinkLeafApiFactory.createSupabaseApi(refreshed.supabaseUrl)
+        return block(refreshed, refreshedApi, "Bearer ${refreshed.authAccessToken}")
     }
 
     private fun parseKeyValueParams(raw: String?): Map<String, String> {
@@ -639,6 +800,167 @@ class LinkLeafRepository(
     private fun computePkceChallenge(verifier: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
         return Base64.encodeToString(digest, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+    }
+
+    suspend fun sendPasswordRecovery(email: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val trimmed = email.trim()
+            require(trimmed.contains("@") && trimmed.contains(".")) {
+                "Enter a valid email address."
+            }
+            val current = settingsStore.settings.value
+            check(current.isSupabaseConfigured) {
+                "Supabase is not configured yet. Configure NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in AI Studio Secrets, or use the Account Portal reset link."
+            }
+            val api = LinkLeafApiFactory.createSupabaseApi(current.supabaseUrl)
+            val res = api.recoverPassword(
+                apiKey = current.supabasePublishableKey,
+                body = SupabaseRecoverRequest(email = trimmed),
+            )
+            if (!res.isSuccessful) {
+                val errBody = res.errorBody()?.string().orEmpty()
+                throw IllegalStateException(parseSupabaseError(errBody, res.code(), res.message()))
+            }
+        }
+    }
+
+    suspend fun syncProfileDetails(profile: ProfileExtendedState): RemoteSyncResult = withContext(Dispatchers.IO) {
+        settingsStore.updateProfile(
+            feedTitle = profile.displayName.ifBlank { "My Link Feed" },
+            avatarEmoji = profile.avatarEmoji,
+        )
+        val current = settingsStore.settings.value
+        if (!current.isSupabaseConfigured || !current.isAuthenticated) {
+            return@withContext RemoteSyncResult.LocalOnly
+        }
+        return@withContext runCatching {
+            val fullBody = ProfileUpdateRequest(
+                displayName = profile.displayName.trim().take(60).ifEmpty { null },
+                bio = profile.bio.trim().take(280),
+                location = profile.location.trim().take(80),
+                ceoTagEnabled = profile.ceoTagEnabled,
+                ceoTitle = profile.roleType.trim().take(40),
+                ceoRelation = profile.roleType.trim().take(40),
+                ceoCompany = profile.companyName.trim().take(80),
+                verificationRequested = profile.verificationRequested,
+                verificationNote = profile.verificationNote.trim().take(240),
+            )
+            val res = executeWithAuthRetry { cfg, api, bearer ->
+                api.updateProfile(
+                    apiKey = cfg.supabasePublishableKey,
+                    bearerToken = bearer,
+                    idFilter = "eq.${cfg.authUserId}",
+                    body = fullBody,
+                )
+            } ?: return@runCatching RemoteSyncResult.LocalOnly
+
+            if (res.isSuccessful) {
+                return@runCatching if (res.body().isNullOrEmpty()) {
+                    RemoteSyncResult.Failed("Supabase matched 0 profile rows. Confirm your profile row exists and RLS update policy allows edits.")
+                } else {
+                    RemoteSyncResult.Synced
+                }
+            }
+
+            val errBody = res.errorBody()?.string().orEmpty()
+            val parsed = parseSupabaseError(errBody, res.code(), res.message())
+
+            if (res.code() == 401) {
+                return@runCatching RemoteSyncResult.Failed("Session expired (HTTP 401). Please sign in again to sync.")
+            }
+
+            if (isMissingColumnError(res.code(), errBody)) {
+                val coreBody = ProfileUpdateRequest(
+                    displayName = profile.displayName.trim().take(60).ifEmpty { null },
+                    bio = profile.bio.trim().take(280),
+                    location = profile.location.trim().take(80),
+                )
+                val coreRes = executeWithAuthRetry { cfg, api, bearer ->
+                    api.updateProfile(
+                        apiKey = cfg.supabasePublishableKey,
+                        bearerToken = bearer,
+                        idFilter = "eq.${cfg.authUserId}",
+                        body = coreBody,
+                    )
+                } ?: return@runCatching RemoteSyncResult.Failed("Supabase HTTP ${res.code()}: $parsed")
+
+                if (coreRes.isSuccessful) {
+                    return@runCatching if (coreRes.body().isNullOrEmpty()) {
+                        RemoteSyncResult.Failed("Core profile update matched 0 rows. Check your profile row and RLS policy.")
+                    } else {
+                        RemoteSyncResult.PartialSync("Name, bio & location synced to Supabase. Optional CEO/verification columns aren't in your profiles table yet ($parsed).")
+                    }
+                }
+                val coreErrBody = coreRes.errorBody()?.string().orEmpty()
+                val coreParsed = parseSupabaseError(coreErrBody, coreRes.code(), coreRes.message())
+                return@runCatching RemoteSyncResult.Failed("Supabase HTTP ${coreRes.code()}: $coreParsed")
+            }
+
+            RemoteSyncResult.Failed("Supabase HTTP ${res.code()}: $parsed")
+        }.getOrElse { err ->
+            RemoteSyncResult.Failed(err.localizedMessage ?: "Network error while saving profile.")
+        }
+    }
+
+    suspend fun syncAppearance(appearance: AppearanceState): RemoteSyncResult = withContext(Dispatchers.IO) {
+        val current = settingsStore.settings.value
+        if (!current.isSupabaseConfigured || !current.isAuthenticated) {
+            return@withContext RemoteSyncResult.LocalOnly
+        }
+        return@withContext runCatching {
+            val res = executeWithAuthRetry { cfg, api, bearer ->
+                api.updateProfile(
+                    apiKey = cfg.supabasePublishableKey,
+                    bearerToken = bearer,
+                    idFilter = "eq.${cfg.authUserId}",
+                    body = ProfileUpdateRequest(
+                        theme = appearance.themeId,
+                        buttonStyle = appearance.buttonShapeId,
+                    ),
+                )
+            } ?: return@runCatching RemoteSyncResult.LocalOnly
+
+            if (res.isSuccessful) {
+                return@runCatching if (res.body().isNullOrEmpty()) {
+                    RemoteSyncResult.Failed("Supabase matched 0 profile rows when saving theme.")
+                } else {
+                    RemoteSyncResult.Synced
+                }
+            }
+            val errBody = res.errorBody()?.string().orEmpty()
+            val parsed = parseSupabaseError(errBody, res.code(), res.message())
+            if (res.code() == 401) {
+                RemoteSyncResult.Failed("Session expired (HTTP 401). Please sign in again.")
+            } else {
+                RemoteSyncResult.Failed("Supabase HTTP ${res.code()}: $parsed")
+            }
+        }.getOrElse { err ->
+            RemoteSyncResult.Failed(err.localizedMessage ?: "Network error while saving appearance.")
+        }
+    }
+
+    suspend fun pingWebhook(rawUrl: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val normalized = UrlHelper.normalizeUrl(rawUrl, allowEmail = false)
+            require(UrlHelper.isValidHttpUrl(normalized)) {
+                "Enter a valid http:// or https:// webhook URL."
+            }
+            val client = okhttp3.OkHttpClient.Builder()
+                .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+            val mediaType = "application/json; charset=utf-8".let { okhttp3.MediaType.Companion.run { it.toMediaType() } }
+            val json = """{"event":"linkleaf.ping","timestamp":${System.currentTimeMillis()}}"""
+            val body = okhttp3.RequestBody.Companion.run { json.toRequestBody(mediaType) }
+            val request = okhttp3.Request.Builder()
+                .url(normalized)
+                .post(body)
+                .build()
+            client.newCall(request).execute().use { resp ->
+                if (resp.isSuccessful) "HTTP ${resp.code} OK"
+                else "HTTP ${resp.code} ${resp.message}"
+            }
+        }
     }
 
     companion object {

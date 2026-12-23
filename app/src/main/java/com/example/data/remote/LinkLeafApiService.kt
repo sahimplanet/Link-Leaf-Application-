@@ -10,7 +10,10 @@ import com.example.data.ProfileUpdateRequest
 import com.example.data.SocialLinkDto
 import com.example.data.SupabaseAuthRequest
 import com.example.data.SupabaseAuthResponse
+import com.example.data.SupabaseLinkIdentityResponse
 import com.example.data.SupabasePkceRequest
+import com.example.data.SupabaseRecoverRequest
+import com.example.data.SupabaseRefreshRequest
 import com.example.data.SupabaseUserDto
 import com.example.data.UsernameCheckResponse
 import com.squareup.moshi.Moshi
@@ -79,16 +82,40 @@ interface SupabaseApiService {
         @Body body: SupabasePkceRequest,
     ): Response<SupabaseAuthResponse>
 
+    @POST("auth/v1/token")
+    suspend fun refreshSession(
+        @Header("apikey") apiKey: String,
+        @Query("grant_type") grantType: String = "refresh_token",
+        @Body body: SupabaseRefreshRequest,
+    ): Response<SupabaseAuthResponse>
+
     @GET("auth/v1/user")
     suspend fun getUser(
         @Header("apikey") apiKey: String,
         @Header("Authorization") bearerToken: String,
     ): Response<SupabaseUserDto>
 
+    @GET("auth/v1/user/identities/authorize")
+    suspend fun linkIdentity(
+        @Header("apikey") apiKey: String,
+        @Header("Authorization") bearerToken: String,
+        @Query("provider") provider: String,
+        @Query("redirect_to") redirectTo: String,
+        @Query("code_challenge") codeChallenge: String,
+        @Query("code_challenge_method") codeChallengeMethod: String = "s256",
+        @Query("skip_http_redirect") skipHttpRedirect: Boolean = true,
+    ): Response<SupabaseLinkIdentityResponse>
+
     @POST("auth/v1/logout")
     suspend fun signOut(
         @Header("apikey") apiKey: String,
         @Header("Authorization") bearerToken: String,
+    ): Response<Unit>
+
+    @POST("auth/v1/recover")
+    suspend fun recoverPassword(
+        @Header("apikey") apiKey: String,
+        @Body body: SupabaseRecoverRequest,
     ): Response<Unit>
 
     @GET("rest/v1/profiles")
