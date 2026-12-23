@@ -21,6 +21,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Sort
+import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Search
@@ -58,6 +60,7 @@ import com.example.ui.components.SchemaBadge
 fun FeedScreen(
     state: LinkLeafUiState,
     onAvatarClick: () -> Unit,
+    onAccountClick: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onTagSelect: (String?) -> Unit,
     onSortSelect: (SortOrder) -> Unit,
@@ -118,13 +121,34 @@ fun FeedScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                SchemaBadge(text = stringResource(R.string.schema_badge))
+                                SchemaBadge(
+                                    text = state.settings.username?.let { "@$it" }
+                                        ?: stringResource(R.string.schema_badge),
+                                )
                                 Text(
                                     text = "${state.allLinks.size} link${if (state.allLinks.size == 1) "" else "s"}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
+                        }
+                        IconButton(
+                            onClick = onAccountClick,
+                            modifier = Modifier.testTag("feed_account_button"),
+                        ) {
+                            Icon(
+                                imageVector = if (state.settings.isAuthenticated) {
+                                    androidx.compose.material.icons.Icons.Filled.AccountCircle
+                                } else {
+                                    androidx.compose.material.icons.Icons.Outlined.AccountCircle
+                                },
+                                contentDescription = stringResource(R.string.cd_account),
+                                tint = if (state.settings.isAuthenticated) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                            )
                         }
                         IconButton(
                             onClick = {

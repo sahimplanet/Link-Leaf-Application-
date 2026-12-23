@@ -67,11 +67,20 @@ class FeedSettingsStore(context: Context) {
         _settings.value = readSettings()
     }
 
-    fun saveAuthSession(userId: String, email: String?, accessToken: String, username: String? = null) {
+    fun saveAuthSession(
+        userId: String,
+        email: String?,
+        accessToken: String,
+        refreshToken: String? = null,
+        username: String? = null,
+    ) {
         val editor = prefs.edit()
             .putString(KEY_AUTH_USER_ID, userId)
             .putString(KEY_AUTH_EMAIL, email)
             .putString(KEY_AUTH_ACCESS_TOKEN, accessToken)
+        if (!refreshToken.isNullOrBlank()) {
+            editor.putString(KEY_AUTH_REFRESH_TOKEN, refreshToken)
+        }
         if (!username.isNullOrBlank()) {
             editor.putString(KEY_USERNAME, username)
         }
@@ -79,12 +88,24 @@ class FeedSettingsStore(context: Context) {
         _settings.value = readSettings()
     }
 
+    fun savePendingPkceVerifier(verifier: String) {
+        prefs.edit().putString(KEY_PKCE_VERIFIER, verifier).apply()
+    }
+
+    fun consumePendingPkceVerifier(): String? {
+        val verifier = prefs.getString(KEY_PKCE_VERIFIER, null)
+        prefs.edit().remove(KEY_PKCE_VERIFIER).apply()
+        return verifier
+    }
+
     fun clearAuthSession() {
         prefs.edit()
             .remove(KEY_AUTH_USER_ID)
             .remove(KEY_AUTH_EMAIL)
             .remove(KEY_AUTH_ACCESS_TOKEN)
+            .remove(KEY_AUTH_REFRESH_TOKEN)
             .remove(KEY_USERNAME)
+            .remove(KEY_PKCE_VERIFIER)
             .apply()
         _settings.value = readSettings()
     }
@@ -116,7 +137,9 @@ class FeedSettingsStore(context: Context) {
         private const val KEY_AUTH_USER_ID = "auth_user_id"
         private const val KEY_AUTH_EMAIL = "auth_email"
         private const val KEY_AUTH_ACCESS_TOKEN = "auth_access_token"
+        private const val KEY_AUTH_REFRESH_TOKEN = "auth_refresh_token"
         private const val KEY_USERNAME = "username"
+        private const val KEY_PKCE_VERIFIER = "pkce_verifier"
         private const val KEY_LAST_SYNCED = "last_synced_epoch"
         private const val KEY_LAST_SYNC_STATUS = "last_sync_status"
     }

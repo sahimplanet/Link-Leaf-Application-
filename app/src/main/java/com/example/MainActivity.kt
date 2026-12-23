@@ -58,6 +58,8 @@ import com.example.data.LinkItem
 import com.example.data.UrlHelper
 import com.example.ui.AppDestination
 import com.example.ui.LinkLeafViewModel
+import com.example.ui.components.AuthDialog
+import com.example.ui.components.AuthMode
 import com.example.ui.components.AvatarEmojiPickerDialog
 import com.example.ui.components.ConfirmActionDialog
 import com.example.ui.components.LinkDetailDialog
@@ -72,11 +74,12 @@ import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private val pendingSharedUrl = mutableStateOf<Pair<String, String>?>(null)
+    private val pendingOAuthCallback = mutableStateOf<Uri?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        captureShareIntent(intent)
+        captureIncomingIntent(intent)
 
         setContent {
             LinkLeafTheme {
@@ -85,6 +88,8 @@ class MainActivity : ComponentActivity() {
                     viewModel = vm,
                     sharedLink = pendingSharedUrl.value,
                     onSharedLinkConsumed = { pendingSharedUrl.value = null },
+                    oauthCallbackUri = pendingOAuthCallback.value,
+                    onOAuthCallbackConsumed = { pendingOAuthCallback.value = null },
                 )
             }
         }
@@ -92,11 +97,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        captureShareIntent(intent)
+        captureIncomingIntent(intent)
     }
 
-    private fun captureShareIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+    private fun captureIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        if (intent.action == Intent.ACTION_VIEW) {
+            val data = intent.data
+            if (data != null && data.scheme == "linkleaf" && data.host == "auth") {
+                pendingOAuthCallback.value = data
+                return
+            }
+        }
+        if (intent.action == Intent.ACTION_SEND && intent.type == "text/plain") {
             val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
             val sharedSubject = intent.getStringExtra(Intent.EXTRA_SUBJECT).orEmpty()
             val extractedUrl = UrlHelper.extractFirstUrl(sharedText) ?: sharedText.trim()
@@ -112,10 +125,14 @@ private fun LinkLeafApp(
     viewModel: LinkLeafViewModel,
     sharedLink: Pair<String, String>?,
     onSharedLinkConsumed: () -> Unit,
+    oauthCallbackUri: Uri?,
+    onOAuthCallbackConsumed: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val authState by viewModel.authUiState.collectAsStateWithLifecycle()
+    val usernameCheck by viewModel.usernameCheck.collectAsStateWithLifecycle()
     val currentTab by viewModel.currentTab.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -127,10 +144,20 @@ private fun LinkLeafApp(
     var pendingDeleteLink by remember { mutableStateOf<LinkItem?>(null) }
     var showClearAllDialog by remember { mutableStateOf(false) }
     var showAvatarPicker by remember { mutableStateOf(false) }
+    var showAuthDialog by remember { mutableStateOf(false) }
+    var authDialogMode by remember { mutableStateOf(AuthMode.SIGN_IN) }
 
     LaunchedEffect(Unit) {
         viewModel.events.collect { msg ->
             snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    LaunchedEffect(oauthCallbackUri) {
+        if (oauthCallbackUri != null) {
+            showAuthDialog = false
+            viewModel.handleOAuthCallback(oauthCallbackUri)
+            onOAuthCallbackConsumed()
         }
     }
 
@@ -252,6 +279,13 @@ private fun LinkLeafApp(
         }
     }
 
+    val launchGoogleOAuth: () -> Unit = {
+        viewModel.buildGoogleOAuthUrl()
+            .onSuccess { authUrl ->
+                openUrl(authUrl)
+            }
+    }
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useRail = maxWidth >= 600.dp
 
@@ -349,6 +383,15 @@ private fun LinkLeafApp(
                             FeedScreen(
                                 state = state,
                                 onAvatarClick = { showAvatarPicker = true },
+                                onAccountClick = {
+                                    viewModel.clearAuthState()
+                                    if (state.settings.isAuthenticated) {
+                                        viewModel.selectTab(AppDestination.SYNC)
+                                    } else {
+                                        authDialogMode = AuthMode.SIGN_IN
+                                        showAuthDialog = true
+                                    }
+                                },
                                 onSearchQueryChange = viewModel::updateSearchQuery,
                                 onTagSelect = viewModel::selectTag,
                                 onSortSelect = viewModel::updateSortOrder,
@@ -389,6 +432,18 @@ private fun LinkLeafApp(
                             SyncScreen(
                                 state = state,
                                 onAvatarClick = { showAvatarPicker = true },
+                                onSignInClick = {
+                                    viewModel.clearAuthState()
+                                    authDialogMode = AuthMode.SIGN_IN
+                                    showAuthDialog = true
+                                },
+                                onSignUpClick = {
+                                    viewModel.clearAuthState()
+                                    authDialogMode = AuthMode.SIGN_UP
+                                    showAuthDialog = true
+                                },
+                                onGoogleSignInClick = launchGoogleOAuth,
+                                onSignOutClick = viewModel::signOut,
                                 onSaveProfile = { title, emoji ->
                                     viewModel.updateProfile(title, emoji)
                                 },
@@ -500,6 +555,33 @@ private fun LinkLeafApp(
                 showAvatarPicker = false
             },
             onDismiss = { showAvatarPicker = false },
+        )
+    }
+
+    if (showAuthDialog) {
+        AuthDialog(
+            initialMode = authDialogMode,
+            avatarEmoji = state.settings.avatarEmoji,
+            supabaseConfigured = state.settings.isSupabaseConfigured,
+            authState = authState,
+            usernameCheck = usernameCheck,
+            onCheckUsername = viewModel::checkUsername,
+            onSignIn = { email, password ->
+                viewModel.signInWithEmail(email, password) {
+                    showAuthDialog = false
+                }
+            },
+            onSignUp = { email, password, username, displayName ->
+                viewModel.signUpWithEmail(email, password, username, displayName) {
+                    showAuthDialog = false
+                }
+            },
+            onContinueWithGoogle = launchGoogleOAuth,
+            onClearAuthState = viewModel::clearAuthState,
+            onDismiss = {
+                viewModel.clearAuthState()
+                showAuthDialog = false
+            },
         )
     }
 }

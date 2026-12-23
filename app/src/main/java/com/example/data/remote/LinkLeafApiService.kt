@@ -10,6 +10,8 @@ import com.example.data.ProfileUpdateRequest
 import com.example.data.SocialLinkDto
 import com.example.data.SupabaseAuthRequest
 import com.example.data.SupabaseAuthResponse
+import com.example.data.SupabasePkceRequest
+import com.example.data.SupabaseUserDto
 import com.example.data.UsernameCheckResponse
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
@@ -69,6 +71,19 @@ interface SupabaseApiService {
         @Query("grant_type") grantType: String = "password",
         @Body body: SupabaseAuthRequest,
     ): Response<SupabaseAuthResponse>
+
+    @POST("auth/v1/token")
+    suspend fun exchangePkceCode(
+        @Header("apikey") apiKey: String,
+        @Query("grant_type") grantType: String = "pkce",
+        @Body body: SupabasePkceRequest,
+    ): Response<SupabaseAuthResponse>
+
+    @GET("auth/v1/user")
+    suspend fun getUser(
+        @Header("apikey") apiKey: String,
+        @Header("Authorization") bearerToken: String,
+    ): Response<SupabaseUserDto>
 
     @POST("auth/v1/logout")
     suspend fun signOut(

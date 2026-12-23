@@ -51,6 +51,11 @@ class LinkLeafViewModel(application: Application) : AndroidViewModel(application
     private val _searchQuery = MutableStateFlow("")
     private val _sortOrder = MutableStateFlow(SortOrder.NEWEST)
     private val _syncState = MutableStateFlow<SyncState>(SyncState.Idle)
+    private val _authUiState = MutableStateFlow<com.example.data.AuthUiState>(com.example.data.AuthUiState.Idle)
+    val authUiState: StateFlow<com.example.data.AuthUiState> = _authUiState.asStateFlow()
+
+    private val _usernameCheck = MutableStateFlow<com.example.data.UsernameCheckResponse?>(null)
+    val usernameCheck: StateFlow<com.example.data.UsernameCheckResponse?> = _usernameCheck.asStateFlow()
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val events: SharedFlow<String> = _events.asSharedFlow()
@@ -203,9 +208,106 @@ class LinkLeafViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun updateProfile(feedTitle: String, avatarEmoji: String) {
-        repository.updateProfile(feedTitle, avatarEmoji)
         viewModelScope.launch {
+            repository.updateProfile(feedTitle, avatarEmoji)
             _events.emit("Feed profile updated.")
+        }
+    }
+
+    fun clearAuthState() {
+        _authUiState.value = com.example.data.AuthUiState.Idle
+    }
+
+    fun checkUsername(username: String) {
+        viewModelScope.launch {
+            repository.checkUsernameAvailability(username)
+                .onSuccess { _usernameCheck.value = it }
+        }
+    }
+
+    fun signInWithEmail(email: String, password: String, onSuccess: () -> Unit) {
+        viewModelScope.launch {
+            _authUiState.value = com.example.data.AuthUiState.Loading("Signing in…")
+            repository.signInSupabase(email, password)
+                .onSuccess { id ->
+                    _authUiState.value = com.example.data.AuthUiState.Idle
+                    _events.emit("Signed in as $id")
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    _authUiState.value = com.example.data.AuthUiState.Error(
+                        err.localizedMessage ?: "Sign-in failed.",
+                    )
+                }
+        }
+    }
+
+    fun signUpWithEmail(
+        email: String,
+        password: String,
+        username: String,
+        displayName: String,
+        onSignedIn: () -> Unit,
+    ) {
+        viewModelScope.launch {
+            _authUiState.value = com.example.data.AuthUiState.Loading("Creating account…")
+            repository.signUpSupabase(email, password, username, displayName)
+                .onSuccess { outcome ->
+                    when (outcome) {
+                        is com.example.data.SignUpOutcome.SignedIn -> {
+                            _authUiState.value = com.example.data.AuthUiState.Idle
+                            _events.emit("Account created and signed in as ${outcome.identifier}")
+                            onSignedIn()
+                        }
+                        is com.example.data.SignUpOutcome.ConfirmationRequired -> {
+                            _authUiState.value = com.example.data.AuthUiState.Notice(
+                                "Account created! Check ${outcome.email} to confirm your email, then sign in.",
+                            )
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    _authUiState.value = com.example.data.AuthUiState.Error(
+                        err.localizedMessage ?: "Sign-up failed.",
+                    )
+                }
+        }
+    }
+
+    fun buildGoogleOAuthUrl(): Result<String> {
+        val result = repository.buildGoogleOAuthLaunchUrl()
+        result.onFailure { err ->
+            _authUiState.value = com.example.data.AuthUiState.Error(
+                err.localizedMessage ?: "Unable to start Google Sign-In.",
+            )
+            viewModelScope.launch {
+                _events.emit(err.localizedMessage ?: "Unable to start Google Sign-In.")
+            }
+        }
+        return result
+    }
+
+    fun handleOAuthCallback(uri: android.net.Uri) {
+        viewModelScope.launch {
+            _authUiState.value = com.example.data.AuthUiState.Loading("Completing Google sign-in…")
+            repository.completeGoogleOAuthCallback(uri)
+                .onSuccess { id ->
+                    _authUiState.value = com.example.data.AuthUiState.Idle
+                    _events.emit("Signed in with Google as $id")
+                }
+                .onFailure { err ->
+                    val msg = err.localizedMessage ?: "Google sign-in failed."
+                    _authUiState.value = com.example.data.AuthUiState.Error(msg)
+                    _events.emit("Google sign-in failed: $msg")
+                }
+        }
+    }
+
+    fun signOut() {
+        viewModelScope.launch {
+            repository.signOutSupabase()
+            _authUiState.value = com.example.data.AuthUiState.Idle
+            _events.emit("Signed out.")
         }
     }
 

@@ -66,4 +66,22 @@
     <string name="cd_link_edit">Edit link</string>
     <string name="cd_link_delete">Delete link</string>
     <string name="cd_back">Navigate back</string>
+    <string name="cd_account">Linkleaf account</string>
+    <string name="cd_show_password">Show password</string>
+    <string name="cd_hide_password">Hide password</string>
+    <string name="auth_section_title">Linkleaf Account</string>
+    <string name="auth_signin_title">Sign in</string>
+    <string name="auth_signup_title">Create account</string>
+    <string name="auth_subtitle">Powered by Supabase Auth</string>
+    <string name="auth_or_email">OR EMAIL</string>
+    <string name="action_sign_in">Sign In</string>
+    <string name="action_sign_up">Sign Up</string>
+    <string name="action_create_account">Create Account</string>
+    <string name="action_sign_out">Sign Out</string>
+    <string name="action_continue_google">Continue with Google</string>
+    <string name="label_email">Email</string>
+    <string name="label_password">Password</string>
+    <string name="label_username">Username</string>
+    <string name="label_display_name">Display Name (optional)</string>
+    <string name="auth_supabase_missing_hint">Add NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in the Secrets panel in AI Studio. For Google Sign-In, enable Google in Supabase Auth and add redirect URL: linkleaf://auth/callback</string>
 </resources>

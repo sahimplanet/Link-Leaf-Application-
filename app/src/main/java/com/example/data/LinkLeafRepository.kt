@@ -1,5 +1,7 @@
 package com.example.data
 
+import android.net.Uri
+import android.util.Base64
 import com.example.data.local.FeedSettingsStore
 import com.example.data.local.LinkDao
 import com.example.data.local.LinkEntity
@@ -9,11 +11,16 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.security.MessageDigest
+import java.security.SecureRandom
 
 /**
  * Coordinates local Room persistence with the real backend from:
  * https://github.com/sahimplanet/Linkleaf
- * - Supabase Auth (`/auth/v1/signup`, `/auth/v1/token`, `/auth/v1/logout`)
+ * - Supabase Auth (`/auth/v1/signup`, `/auth/v1/token`, `/auth/v1/user`, `/auth/v1/authorize`, `/auth/v1/logout`)
  * - Supabase PostgREST (`/rest/v1/profiles`, `/rest/v1/links`, `/rest/v1/social_links`)
  * - Supabase RPC (`/rest/v1/rpc/increment_link_click`)
  * - Next.js API routes (`/api/username/check`, `/api/links/{id}/click`, `/api/link-preview`)
@@ -32,6 +39,18 @@ class LinkLeafRepository(
 
     suspend fun saveLink(item: LinkItem) = withContext(Dispatchers.IO) {
         linkDao.upsertLink(LinkEntity.fromDomain(item))
+        val current = settingsStore.settings.value
+        if (current.isSupabaseConfigured && current.isAuthenticated) {
+            val userId = current.authUserId!!
+            val api = LinkLeafApiFactory.createSupabaseApi(current.supabaseUrl)
+            runCatching {
+                api.upsertLinks(
+                    apiKey = current.supabasePublishableKey,
+                    bearerToken = "Bearer ${current.authAccessToken}",
+                    rows = listOf(item.toSupabaseRow(userId)),
+                )
+            }
+        }
     }
 
     suspend fun deleteLink(id: String) = withContext(Dispatchers.IO) {
@@ -53,8 +72,20 @@ class LinkLeafRepository(
         linkDao.deleteAll()
     }
 
-    fun updateProfile(feedTitle: String, avatarEmoji: String) {
+    suspend fun updateProfile(feedTitle: String, avatarEmoji: String) = withContext(Dispatchers.IO) {
         settingsStore.updateProfile(feedTitle, avatarEmoji)
+        val current = settingsStore.settings.value
+        if (current.isSupabaseConfigured && current.isAuthenticated) {
+            val api = LinkLeafApiFactory.createSupabaseApi(current.supabaseUrl)
+            runCatching {
+                api.updateProfile(
+                    apiKey = current.supabasePublishableKey,
+                    bearerToken = "Bearer ${current.authAccessToken}",
+                    idFilter = "eq.${current.authUserId}",
+                    body = ProfileUpdateRequest(displayName = feedTitle.trim().take(60)),
+                )
+            }
+        }
     }
 
     fun updateAvatarEmoji(emoji: String) {
@@ -65,15 +96,11 @@ class LinkLeafRepository(
         settingsStore.updateBackendUrl(url)
     }
 
-    fun updateSupabaseConfig(supabaseUrl: String, publishableKey: String) {
-        settingsStore.updateSupabaseConfig(supabaseUrl, publishableKey)
-    }
-
     suspend fun signInSupabase(email: String, password: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val current = settingsStore.settings.value
             check(current.isSupabaseConfigured) {
-                "Configure NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY first."
+                "Supabase is not configured yet. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in AI Studio Secrets."
             }
             val api = LinkLeafApiFactory.createSupabaseApi(current.supabaseUrl)
             val res = api.signInWithPassword(
@@ -81,28 +108,217 @@ class LinkLeafRepository(
                 body = SupabaseAuthRequest(email = email.trim(), password = password),
             )
             if (!res.isSuccessful) {
-                throw IllegalStateException("HTTP ${res.code()}: ${res.errorBody()?.string().orEmpty().ifBlank { res.message() }}")
+                val errBody = res.errorBody()?.string().orEmpty()
+                throw IllegalStateException(parseAuthError(errBody, res.code(), res.message()))
             }
-            val body = res.body() ?: throw IllegalStateException("Empty auth response.")
-            val token = body.accessToken ?: throw IllegalStateException(body.errorDescription ?: body.msg ?: "Missing access token.")
+            val body = res.body() ?: throw IllegalStateException("Empty sign-in response.")
+            val token = body.accessToken
+                ?: throw IllegalStateException(body.errorDescription ?: body.msg ?: "Missing access token.")
             val user = body.user ?: throw IllegalStateException("Missing user payload.")
-            val profileRes = api.getProfileById(
+            hydrateSessionAndPullLinks(
+                supabaseUrl = current.supabaseUrl,
                 apiKey = current.supabasePublishableKey,
-                bearerToken = "Bearer $token",
-                idFilter = "eq.${user.id}",
-            )
-            val profile = profileRes.body()?.firstOrNull()
-            settingsStore.saveAuthSession(
+                accessToken = token,
+                refreshToken = body.refreshToken,
                 userId = user.id,
                 email = user.email,
-                accessToken = token,
-                username = profile?.username,
             )
-            if (profile != null && profile.displayName.isNotBlank()) {
-                settingsStore.updateProfile(profile.displayName, current.avatarEmoji)
-            }
             user.email ?: user.id
         }
+    }
+
+    suspend fun signUpSupabase(
+        email: String,
+        password: String,
+        username: String,
+        displayName: String,
+    ): Result<SignUpOutcome> = withContext(Dispatchers.IO) {
+        runCatching {
+            val current = settingsStore.settings.value
+            check(current.isSupabaseConfigured) {
+                "Supabase is not configured yet. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in AI Studio Secrets."
+            }
+            val cleanedHandle = LinkLeafValidation.normalizeUsername(username)
+            val formatErr = LinkLeafValidation.validateUsernameFormat(cleanedHandle)
+            require(formatErr == null) { formatErr!! }
+
+            val availability = checkUsernameAvailability(cleanedHandle).getOrNull()
+            if (availability != null && !availability.available && availability.unconfigured != true) {
+                throw IllegalStateException(availability.reason ?: "@$cleanedHandle is already taken.")
+            }
+
+            val cleanDisplay = displayName.trim().ifEmpty { cleanedHandle }.take(60)
+            val api = LinkLeafApiFactory.createSupabaseApi(current.supabaseUrl)
+            val res = api.signUp(
+                apiKey = current.supabasePublishableKey,
+                body = SupabaseAuthRequest(
+                    email = email.trim(),
+                    password = password,
+                    data = mapOf(
+                        "username" to cleanedHandle,
+                        "display_name" to cleanDisplay,
+                    ),
+                ),
+            )
+            if (!res.isSuccessful) {
+                val errBody = res.errorBody()?.string().orEmpty()
+                throw IllegalStateException(parseAuthError(errBody, res.code(), res.message()))
+            }
+            val body = res.body() ?: throw IllegalStateException("Empty sign-up response.")
+            val token = body.accessToken
+            val user = body.user
+            if (!token.isNullOrBlank() && user != null) {
+                val count = hydrateSessionAndPullLinks(
+                    supabaseUrl = current.supabaseUrl,
+                    apiKey = current.supabasePublishableKey,
+                    accessToken = token,
+                    refreshToken = body.refreshToken,
+                    userId = user.id,
+                    email = user.email ?: email.trim(),
+                    fallbackUsername = cleanedHandle,
+                    fallbackDisplayName = cleanDisplay,
+                )
+                SignUpOutcome.SignedIn(user.email ?: email.trim(), count)
+            } else {
+                SignUpOutcome.ConfirmationRequired(email.trim())
+            }
+        }
+    }
+
+    /**
+     * Generates a Supabase Hosted Google OAuth authorize URL using PKCE (S256).
+     * Also supports implicit `#access_token` redirects if the Supabase project uses implicit flow.
+     */
+    fun buildGoogleOAuthLaunchUrl(redirectUri: String = OAUTH_REDIRECT_URI): Result<String> {
+        return runCatching {
+            val current = settingsStore.settings.value
+            check(current.isSupabaseConfigured) {
+                "Supabase is not configured yet. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in AI Studio Secrets, and enable Google in Supabase Auth."
+            }
+            val verifier = generatePkceVerifier()
+            val challenge = computePkceChallenge(verifier)
+            settingsStore.savePendingPkceVerifier(verifier)
+
+            val base = LinkLeafApiFactory.normalizeBaseUrl(current.supabaseUrl)
+            val encodedRedirect = URLEncoder.encode(redirectUri, "UTF-8")
+            val encodedChallenge = URLEncoder.encode(challenge, "UTF-8")
+            "${base}auth/v1/authorize?provider=google&redirect_to=$encodedRedirect&code_challenge=$encodedChallenge&code_challenge_method=s256&prompt=select_account"
+        }
+    }
+
+    suspend fun completeGoogleOAuthCallback(callbackUri: Uri): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val current = settingsStore.settings.value
+            check(current.isSupabaseConfigured) {
+                "Supabase is not configured yet."
+            }
+
+            val queryError = callbackUri.getQueryParameter("error_description")
+                ?: callbackUri.getQueryParameter("error")
+            val fragmentParams = parseKeyValueParams(callbackUri.fragment)
+            val fragmentError = fragmentParams["error_description"] ?: fragmentParams["error"]
+            if (!queryError.isNullOrBlank() || !fragmentError.isNullOrBlank()) {
+                throw IllegalStateException(queryError ?: fragmentError ?: "Google sign-in was cancelled.")
+            }
+
+            val api = LinkLeafApiFactory.createSupabaseApi(current.supabaseUrl)
+            val authCode = callbackUri.getQueryParameter("code")
+
+            val (accessToken, refreshToken, knownUser) = if (!authCode.isNullOrBlank()) {
+                val verifier = settingsStore.consumePendingPkceVerifier()
+                    ?: throw IllegalStateException("Missing PKCE verifier for Google sign-in. Please try again.")
+                val tokenRes = api.exchangePkceCode(
+                    apiKey = current.supabasePublishableKey,
+                    body = SupabasePkceRequest(authCode = authCode, codeVerifier = verifier),
+                )
+                if (!tokenRes.isSuccessful) {
+                    val err = tokenRes.errorBody()?.string().orEmpty()
+                    throw IllegalStateException(parseAuthError(err, tokenRes.code(), tokenRes.message()))
+                }
+                val body = tokenRes.body() ?: throw IllegalStateException("Empty Google OAuth token response.")
+                Triple(
+                    body.accessToken ?: throw IllegalStateException("Missing access token."),
+                    body.refreshToken,
+                    body.user,
+                )
+            } else {
+                val token = fragmentParams["access_token"]
+                    ?: callbackUri.getQueryParameter("access_token")
+                    ?: throw IllegalStateException("Google OAuth callback did not contain an access token or code.")
+                val refresh = fragmentParams["refresh_token"]
+                    ?: callbackUri.getQueryParameter("refresh_token")
+                Triple(token, refresh, null)
+            }
+
+            val user = knownUser ?: run {
+                val userRes = api.getUser(
+                    apiKey = current.supabasePublishableKey,
+                    bearerToken = "Bearer $accessToken",
+                )
+                if (!userRes.isSuccessful || userRes.body() == null) {
+                    throw IllegalStateException("Unable to load Supabase user profile (HTTP ${userRes.code()}).")
+                }
+                userRes.body()!!
+            }
+
+            hydrateSessionAndPullLinks(
+                supabaseUrl = current.supabaseUrl,
+                apiKey = current.supabasePublishableKey,
+                accessToken = accessToken,
+                refreshToken = refreshToken,
+                userId = user.id,
+                email = user.email,
+            )
+            user.email ?: user.id
+        }
+    }
+
+    private suspend fun hydrateSessionAndPullLinks(
+        supabaseUrl: String,
+        apiKey: String,
+        accessToken: String,
+        refreshToken: String?,
+        userId: String,
+        email: String?,
+        fallbackUsername: String? = null,
+        fallbackDisplayName: String? = null,
+    ): Int {
+        val api = LinkLeafApiFactory.createSupabaseApi(supabaseUrl)
+        val bearer = "Bearer $accessToken"
+        val profile = runCatching {
+            api.getProfileById(apiKey = apiKey, bearerToken = bearer, idFilter = "eq.$userId")
+                .body()?.firstOrNull()
+        }.getOrNull()
+
+        settingsStore.saveAuthSession(
+            userId = userId,
+            email = email,
+            accessToken = accessToken,
+            refreshToken = refreshToken,
+            username = profile?.username ?: fallbackUsername,
+        )
+
+        val resolvedName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName
+        if (!resolvedName.isNullOrBlank()) {
+            settingsStore.updateProfile(resolvedName, settingsStore.settings.value.avatarEmoji)
+        }
+
+        val linksRes = runCatching {
+            api.getLinks(apiKey = apiKey, bearerToken = bearer, userIdFilter = "eq.$userId")
+        }.getOrNull()
+
+        val rows = linksRes?.body().orEmpty()
+        val existingById = linkDao.getAllLinksOnce().associateBy { it.id }
+        val entities = rows.filter {
+            it.title.isNotBlank() && UrlHelper.isValidHttpUrl(it.url)
+        }.map { row ->
+            LinkEntity.fromSupabaseRow(row, existing = existingById[row.id])
+        }
+        if (entities.isNotEmpty()) {
+            linkDao.upsertAll(entities)
+        }
+        settingsStore.recordSyncResult(System.currentTimeMillis(), "Signed in and synced ${entities.size} link(s).")
+        return entities.size
     }
 
     suspend fun signOutSupabase(): Result<Unit> = withContext(Dispatchers.IO) {
@@ -118,21 +334,15 @@ class LinkLeafRepository(
                 }
             }
             settingsStore.clearAuthSession()
+            settingsStore.recordSyncResult(null, "Signed out of Linkleaf.")
         }
     }
 
-    /**
-     * Pulls either:
-     * 1. Authenticated user's links from Supabase `rest/v1/links` when Supabase + Auth are active,
-     * 2. Public profile links from Supabase `rest/v1/profiles?username=eq.{u}` when a handle URL (`https://host/{username}`) is given,
-     * 3. Or validates connectivity against `/api/username/check` on the deployed Next.js backend.
-     */
     suspend fun pullFromBackend(rawUrl: String): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
             val current = settingsStore.settings.value
             val trimmed = rawUrl.trim()
 
-            // Direct Supabase sync if configured & signed in
             if (current.isSupabaseConfigured && current.isAuthenticated) {
                 val api = LinkLeafApiFactory.createSupabaseApi(current.supabaseUrl)
                 val bearer = "Bearer ${current.authAccessToken}"
@@ -157,12 +367,10 @@ class LinkLeafRepository(
                 if (trimmed.isNotEmpty()) {
                     settingsStore.updateBackendUrl(trimmed)
                 }
-                val now = System.currentTimeMillis()
-                settingsStore.recordSyncResult(now, "Pulled ${entities.size} link(s) from Supabase.")
+                settingsStore.recordSyncResult(System.currentTimeMillis(), "Pulled ${entities.size} link(s) from Supabase.")
                 return@runCatching entities.size
             }
 
-            // Public handle pull from Supabase (`https://host/username` or bare `@username` when Supabase is configured)
             val handleCandidate = extractHandleCandidate(trimmed)
             if (current.isSupabaseConfigured && handleCandidate != null) {
                 val api = LinkLeafApiFactory.createSupabaseApi(current.supabaseUrl)
@@ -194,12 +402,10 @@ class LinkLeafRepository(
                 if (profile.displayName.isNotBlank()) {
                     settingsStore.updateProfile(profile.displayName, current.avatarEmoji)
                 }
-                val now = System.currentTimeMillis()
-                settingsStore.recordSyncResult(now, "Pulled ${entities.size} active link(s) for @$handleCandidate.")
+                settingsStore.recordSyncResult(System.currentTimeMillis(), "Pulled ${entities.size} active link(s) for @$handleCandidate.")
                 return@runCatching entities.size
             }
 
-            // Fallback: verify LinkLeaf Next.js API server reachability via GET /api/username/check
             val siteUrl = trimmed.ifEmpty { current.backendBaseUrl }
             check(siteUrl.isNotEmpty()) {
                 "Configure NEXT_PUBLIC_SUPABASE_URL & key, or enter your deployed LinkLeaf site URL."
@@ -214,7 +420,7 @@ class LinkLeafRepository(
             val statusMsg = if (body?.unconfigured == true) {
                 "Connected to LinkLeaf API, but Supabase is not configured on that server yet."
             } else {
-                "Connected to LinkLeaf API (${body?.username ?: "ok"}). Sign in with Supabase to sync private links."
+                "Connected to LinkLeaf API (${body?.username ?: "ok"}). Sign in to sync your account links."
             }
             settingsStore.recordSyncResult(System.currentTimeMillis(), statusMsg)
             0
@@ -231,10 +437,10 @@ class LinkLeafRepository(
                 settingsStore.updateBackendUrl(trimmed)
             }
             check(current.isSupabaseConfigured) {
-                "Configure NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in Secrets / .env to push links."
+                "Configure NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in AI Studio Secrets to push links."
             }
             check(current.isAuthenticated) {
-                "Sign in to your LinkLeaf Supabase account to push links (Row Level Security requires auth.uid())."
+                "Sign in to your Linkleaf Supabase account first."
             }
             val userId = current.authUserId!!
             val api = LinkLeafApiFactory.createSupabaseApi(current.supabaseUrl)
@@ -262,11 +468,6 @@ class LinkLeafRepository(
         }
     }
 
-    /**
-     * Tracks a click against the real sahimplanet/Linkleaf click analytics endpoint:
-     * - Prefers Supabase RPC `increment_link_click(target_link_id, click_referrer)`
-     * - Falls back to Next.js `POST /api/links/{id}/click`
-     */
     suspend fun recordLinkClick(link: LinkItem, referrer: String = "android-app") = withContext(Dispatchers.IO) {
         val current = settingsStore.settings.value
         val updatedLocal = link.copy(clickCount = link.clickCount + 1)
@@ -298,13 +499,6 @@ class LinkLeafRepository(
                 return@runCatching UsernameCheckResponse(available = false, username = normalized, reason = formatErr)
             }
             val current = settingsStore.settings.value
-            if (current.backendBaseUrl.isNotBlank() && UrlHelper.isValidHttpUrl(current.backendBaseUrl)) {
-                val webApi = LinkLeafApiFactory.createWebApi(current.backendBaseUrl)
-                val res = webApi.checkUsername(normalized)
-                if (res.isSuccessful && res.body() != null) {
-                    return@runCatching res.body()!!
-                }
-            }
             if (current.isSupabaseConfigured) {
                 val api = LinkLeafApiFactory.createSupabaseApi(current.supabaseUrl)
                 val res = api.getPublicProfileByUsername(
@@ -322,22 +516,14 @@ class LinkLeafRepository(
                     )
                 }
             }
+            if (current.backendBaseUrl.isNotBlank() && UrlHelper.isValidHttpUrl(current.backendBaseUrl)) {
+                val webApi = LinkLeafApiFactory.createWebApi(current.backendBaseUrl)
+                val res = webApi.checkUsername(normalized)
+                if (res.isSuccessful && res.body() != null) {
+                    return@runCatching res.body()!!
+                }
+            }
             UsernameCheckResponse(available = true, username = normalized, unconfigured = true)
-        }
-    }
-
-    suspend fun fetchLinkPreview(url: String): Result<LinkPreviewMetaDto> = withContext(Dispatchers.IO) {
-        runCatching {
-            val current = settingsStore.settings.value
-            check(current.backendBaseUrl.isNotBlank() && UrlHelper.isValidHttpUrl(current.backendBaseUrl)) {
-                "Set your LinkLeaf Next.js server URL to fetch link previews."
-            }
-            val webApi = LinkLeafApiFactory.createWebApi(current.backendBaseUrl)
-            val res = webApi.getLinkPreview(url)
-            if (!res.isSuccessful || res.body() == null) {
-                throw IllegalStateException("HTTP ${res.code()}: preview unavailable.")
-            }
-            res.body()!!
         }
     }
 
@@ -410,7 +596,7 @@ class LinkLeafRepository(
             return normalized.takeIf { LinkLeafValidation.validateUsernameFormat(it) == null }
         }
         return try {
-            val uri = java.net.URI(trimmed)
+            val uri = URI(trimmed)
             val segments = uri.path.orEmpty().split('/').filter { it.isNotBlank() }
             if (segments.size == 1) {
                 val candidate = LinkLeafValidation.normalizeUsername(segments[0])
@@ -421,5 +607,41 @@ class LinkLeafRepository(
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun parseAuthError(rawBody: String, code: Int, fallback: String): String {
+        val jsonHint = listOf("msg", "error_description", "message", "error")
+            .firstNotNullOfOrNull { key ->
+                Regex(""""$key"\s*:\s*"([^"]+)"""").find(rawBody)?.groupValues?.getOrNull(1)
+            }
+        return jsonHint ?: fallback.ifBlank { "HTTP $code authentication error." }
+    }
+
+    private fun parseKeyValueParams(raw: String?): Map<String, String> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return raw.split('&')
+            .mapNotNull { pair ->
+                val idx = pair.indexOf('=')
+                if (idx <= 0) return@mapNotNull null
+                val key = URLDecoder.decode(pair.substring(0, idx), "UTF-8")
+                val value = URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
+                key to value
+            }
+            .toMap()
+    }
+
+    private fun generatePkceVerifier(): String {
+        val bytes = ByteArray(32)
+        SecureRandom().nextBytes(bytes)
+        return Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+    }
+
+    private fun computePkceChallenge(verifier: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
+        return Base64.encodeToString(digest, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+    }
+
+    companion object {
+        const val OAUTH_REDIRECT_URI = "linkleaf://auth/callback"
     }
 }

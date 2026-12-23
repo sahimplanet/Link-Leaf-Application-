@@ -57,6 +57,10 @@ import java.util.Locale
 fun SyncScreen(
     state: LinkLeafUiState,
     onAvatarClick: () -> Unit,
+    onSignInClick: () -> Unit,
+    onSignUpClick: () -> Unit,
+    onGoogleSignInClick: () -> Unit,
+    onSignOutClick: () -> Unit,
     onSaveProfile: (String, String) -> Unit,
     onSaveBackendUrl: (String) -> Unit,
     onPullSync: (String) -> Unit,
@@ -96,10 +100,134 @@ fun SyncScreen(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Manage your feed profile, backend API endpoint, and portable exports.",
+                        text = "Manage your Supabase account, feed profile, backend sync, and portable exports.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+            }
+
+            item(key = "account_card") {
+                Surface(
+                    shape = MaterialTheme.shapes.large,
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.auth_section_title),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            SchemaBadge(
+                                text = when {
+                                    state.settings.isAuthenticated -> "Signed In"
+                                    state.settings.isSupabaseConfigured -> "Supabase Ready"
+                                    else -> "Setup Needed"
+                                },
+                            )
+                        }
+
+                        if (state.settings.isAuthenticated) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                EmojiAvatar(
+                                    emoji = state.settings.avatarEmoji,
+                                    contentDescription = stringResource(R.string.cd_avatar_button),
+                                    size = 48.dp,
+                                    onClick = onAvatarClick,
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = state.settings.username?.let { "@$it" } ?: state.settings.feedTitle,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = state.settings.authEmail ?: state.settings.authUserId.orEmpty(),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                            ) {
+                                OutlinedButton(
+                                    onClick = onSignOutClick,
+                                    modifier = Modifier.testTag("sync_signout_button"),
+                                ) {
+                                    Text(stringResource(R.string.action_sign_out))
+                                }
+                            }
+                        } else {
+                            if (!state.settings.isSupabaseConfigured) {
+                                Text(
+                                    text = stringResource(R.string.auth_supabase_missing_hint),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                Text(
+                                    text = "Sign in or create an account to sync your links and profile with Supabase.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Button(
+                                    onClick = onSignInClick,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("sync_signin_button"),
+                                ) {
+                                    Text(stringResource(R.string.action_sign_in))
+                                }
+                                OutlinedButton(
+                                    onClick = onSignUpClick,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("sync_signup_button"),
+                                ) {
+                                    Text(stringResource(R.string.action_sign_up))
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onGoogleSignInClick,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("sync_google_button"),
+                            ) {
+                                Text(
+                                    text = "G",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = stringResource(R.string.action_continue_google),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+                        }
+                    }
                 }
             }
 

@@ -151,6 +151,12 @@ data class SupabaseUserDto(
 )
 
 @JsonClass(generateAdapter = true)
+data class SupabasePkceRequest(
+    @Json(name = "auth_code") val authCode: String,
+    @Json(name = "code_verifier") val codeVerifier: String,
+)
+
+@JsonClass(generateAdapter = true)
 data class SupabaseAuthResponse(
     @Json(name = "access_token") val accessToken: String? = null,
     @Json(name = "refresh_token") val refreshToken: String? = null,
@@ -159,6 +165,18 @@ data class SupabaseAuthResponse(
     val msg: String? = null,
     @Json(name = "error_description") val errorDescription: String? = null,
 )
+
+sealed class AuthUiState {
+    data object Idle : AuthUiState()
+    data class Loading(val label: String) : AuthUiState()
+    data class Notice(val message: String) : AuthUiState()
+    data class Error(val message: String) : AuthUiState()
+}
+
+sealed class SignUpOutcome {
+    data class SignedIn(val identifier: String, val pulledLinks: Int) : SignUpOutcome()
+    data class ConfirmationRequired(val email: String) : SignUpOutcome()
+}
 
 /**
  * Portable JSON bundle for import/export (supports sahimplanet/Linkleaf `PublicProfileBundle`
