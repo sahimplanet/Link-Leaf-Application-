@@ -157,17 +157,29 @@ class LinkLeafViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             val normalizedUrl = UrlHelper.normalizeUrl(url)
             val normalizedVia = viaUrl.trim().takeIf { it.isNotEmpty() }?.let { UrlHelper.normalizeUrl(it) }
+            val existing = existingId?.let { id -> uiState.value.allLinks.firstOrNull { it.id == id } }
             val item = LinkItem(
                 id = existingId ?: UrlHelper.generateId(),
-                title = title.trim(),
+                title = title.trim().take(80),
                 url = normalizedUrl,
                 timestampEpochMillis = existingTimestamp ?: System.currentTimeMillis(),
-                summary = summary.trim().takeIf { it.isNotEmpty() },
+                summary = summary.trim().takeIf { it.isNotEmpty() }?.take(120),
                 tags = UrlHelper.parseTagsCsv(tagsCsv),
                 viaUrl = normalizedVia,
+                userId = existing?.userId ?: uiState.value.settings.authUserId,
+                icon = existing?.icon ?: "link",
+                isActive = existing?.isActive ?: true,
+                position = existing?.position ?: uiState.value.allLinks.size,
+                clickCount = existing?.clickCount ?: 0,
             )
             repository.saveLink(item)
             _events.emit(if (existingId == null) "Link saved to feed." else "Link updated.")
+        }
+    }
+
+    fun recordLinkClick(link: LinkItem) {
+        viewModelScope.launch {
+            repository.recordLinkClick(link)
         }
     }
 
@@ -208,7 +220,7 @@ class LinkLeafViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             repository.importFeedJson(rawJson)
                 .onSuccess { count ->
-                    _events.emit("Imported $count link(s) from linkleaf.v1 JSON.")
+                    _events.emit("Imported $count link(s) from Linkleaf JSON.")
                 }
                 .onFailure { err ->
                     _events.emit("Import failed: ${err.localizedMessage ?: "Invalid JSON"}")
@@ -222,15 +234,16 @@ class LinkLeafViewModel(application: Application) : AndroidViewModel(application
 
     fun pullFromBackend(rawUrl: String) {
         val url = rawUrl.trim()
-        if (!UrlHelper.isValidHttpUrl(url)) {
+        val hasSupabase = uiState.value.settings.isSupabaseConfigured
+        if (!hasSupabase && url.isNotEmpty() && !UrlHelper.isValidHttpUrl(url)) {
             _syncState.value = SyncState.Error("Enter a valid http:// or https:// backend URL.")
             return
         }
         viewModelScope.launch {
-            _syncState.value = SyncState.Running("Pulling feed from backend…")
+            _syncState.value = SyncState.Running("Syncing from Linkleaf backend…")
             repository.pullFromBackend(url)
                 .onSuccess { count ->
-                    val msg = "Pulled $count link(s) from backend."
+                    val msg = if (count > 0) "Pulled $count link(s) from Linkleaf backend." else uiState.value.settings.lastSyncStatus ?: "Connected to Linkleaf backend."
                     _syncState.value = SyncState.Success(msg)
                     _events.emit(msg)
                 }
@@ -244,15 +257,16 @@ class LinkLeafViewModel(application: Application) : AndroidViewModel(application
 
     fun pushToBackend(rawUrl: String) {
         val url = rawUrl.trim()
-        if (!UrlHelper.isValidHttpUrl(url)) {
+        val hasSupabase = uiState.value.settings.isSupabaseConfigured
+        if (!hasSupabase && url.isNotEmpty() && !UrlHelper.isValidHttpUrl(url)) {
             _syncState.value = SyncState.Error("Enter a valid http:// or https:// backend URL.")
             return
         }
         viewModelScope.launch {
-            _syncState.value = SyncState.Running("Pushing local links to backend…")
+            _syncState.value = SyncState.Running("Pushing local links to Linkleaf backend…")
             repository.pushToBackend(url)
                 .onSuccess { count ->
-                    val msg = "Pushed $count link(s) to backend."
+                    val msg = "Pushed $count link(s) to Linkleaf backend."
                     _syncState.value = SyncState.Success(msg)
                     _events.emit(msg)
                 }

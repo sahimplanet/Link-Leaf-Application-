@@ -1,22 +1,49 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# LinkLeaf Android setup & build helper script.
-# Optional: set LINKLEAF_API_BASE_URL before running to pre-configure the backend URL in BuildConfig.
-# Example:
-#   LINKLEAF_API_BASE_URL="https://your-server.example.com/" ./scripts/setup_linkleaf.sh
+# LinkLeaf Android + Backend Setup Script
+# Integrated Backend Repo: https://github.com/sahimplanet/Linkleaf
+#
+# Usage:
+#   ./scripts/setup_linkleaf.sh
+#   ./scripts/setup_linkleaf.sh --clone-backend ./linkleaf-backend
 
-echo "Checking Android environment..."
+BACKEND_REPO="https://github.com/sahimplanet/Linkleaf.git"
+
+echo "==> Checking Android environment..."
 if [ -z "${ANDROID_SDK_ROOT:-}" ] && [ -z "${ANDROID_HOME:-}" ]; then
   echo "Warning: ANDROID_SDK_ROOT / ANDROID_HOME is not set."
 fi
 
-if [ -n "${LINKLEAF_API_BASE_URL:-}" ]; then
-  echo "Using LINKLEAF_API_BASE_URL=${LINKLEAF_API_BASE_URL}"
+echo "==> Checking .env configuration..."
+if [ ! -f ".env" ]; then
+  cp .env.example .env
+  echo "Created .env from .env.example — fill in NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY, and NEXT_PUBLIC_SITE_URL (or configure them in the AI Studio Secrets panel)."
 else
-  echo "LINKLEAF_API_BASE_URL not set; users can configure the backend URL in-app (Sync tab)."
+  echo "Found existing .env file."
 fi
 
-echo "Building LinkLeaf debug APK..."
+if [ "${1:-}" = "--clone-backend" ]; then
+  TARGET_DIR="${2:-./linkleaf-backend}"
+  echo "==> Cloning ${BACKEND_REPO} into ${TARGET_DIR}..."
+  if [ -d "${TARGET_DIR}" ]; then
+    echo "Directory ${TARGET_DIR} already exists; skipping clone."
+  else
+    git clone "${BACKEND_REPO}" "${TARGET_DIR}"
+  fi
+  if command -v npm >/dev/null 2>&1; then
+    echo "==> Installing Next.js backend dependencies..."
+    (cd "${TARGET_DIR}" && npm install)
+    echo "==> Remember to apply Supabase SQL migrations in order:"
+    echo "    1. ${TARGET_DIR}/supabase/migrations/0001_initial_schema.sql"
+    echo "    2. ${TARGET_DIR}/supabase/migrations/0002_extended_features.sql"
+    echo "    3. ${TARGET_DIR}/supabase/migrations/0003_ceo_tags_and_tools.sql"
+    echo "    4. ${TARGET_DIR}/supabase/migrations/0004_verification_applications.sql"
+  else
+    echo "npm not found; install Node.js 20+ to run the Next.js backend locally."
+  fi
+fi
+
+echo "==> Building LinkLeaf Android debug APK..."
 ./gradlew :app:assembleDebug
-echo "Done."
+echo "==> Done."

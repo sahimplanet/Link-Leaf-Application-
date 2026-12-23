@@ -362,7 +362,10 @@ private fun LinkLeafApp(
                                     importJsonLauncher.launch(arrayOf("application/json", "text/plain"))
                                 },
                                 onLinkClick = { viewingLink = it },
-                                onOpenUrl = { openUrl(it.url) },
+                                onOpenUrl = { link ->
+                                    viewModel.recordLinkClick(link)
+                                    openUrl(link.url)
+                                },
                                 onCopyUrl = { copyUrl(it.url) },
                                 onShareLink = shareLink,
                                 onDeleteLink = { pendingDeleteLink = it },
@@ -445,7 +448,10 @@ private fun LinkLeafApp(
         LinkDetailDialog(
             link = link,
             onDismiss = { viewingLink = null },
-            onOpenUrl = openUrl,
+            onOpenUrl = { raw ->
+                if (raw == link.url) viewModel.recordLinkClick(link)
+                openUrl(raw)
+            },
             onCopyUrl = copyUrl,
             onShare = shareLink,
             onEdit = { toEdit ->

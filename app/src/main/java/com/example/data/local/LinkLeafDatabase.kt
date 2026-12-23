@@ -5,7 +5,7 @@ import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
 
-@Database(entities = [LinkEntity::class], version = 1, exportSchema = false)
+@Database(entities = [LinkEntity::class], version = 2, exportSchema = false)
 abstract class LinkLeafDatabase : RoomDatabase() {
     abstract fun linkDao(): LinkDao
 
@@ -19,7 +19,7 @@ abstract class LinkLeafDatabase : RoomDatabase() {
                     context.applicationContext,
                     LinkLeafDatabase::class.java,
                     "linkleaf.db",
-                ).build().also { INSTANCE = it }
+                ).fallbackToDestructiveMigration(dropAllTables = true).build().also { INSTANCE = it }
             }
         }
     }

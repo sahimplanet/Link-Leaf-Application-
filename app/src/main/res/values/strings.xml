@@ -37,7 +37,7 @@
     <string name="empty_tags_subtitle">Add comma-separated tags when saving links to organize your feed by topic.</string>
     <string name="sync_profile_section">Feed Profile</string>
     <string name="sync_backend_section">Backend API Sync</string>
-    <string name="sync_backend_hint">Enter your LinkLeaf server base URL (for example https://example.com/). Endpoints expected: GET api/v1/feed, POST api/v1/links, DELETE api/v1/links/{id}.</string>
+    <string name="sync_backend_hint">Connected to sahimplanet/Linkleaf backend schema (Supabase REST/Auth/RPC + Next.js /api/username/check, /api/links/{id}/click, /api/link-preview). Enter your deployed site URL or public profile URL (https://host/username).</string>
     <string name="sync_portability_section">Import &amp; Export</string>
     <string name="sync_danger_section">Local Storage</string>
     <string name="label_feed_title">Feed Title</string>

@@ -1,6 +1,7 @@
 package com.example.data.local
 
 import android.content.Context
+import com.example.BuildConfig
 import com.example.data.FeedSettings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -12,14 +13,30 @@ class FeedSettingsStore(context: Context) {
     private val _settings = MutableStateFlow(readSettings())
     val settings: StateFlow<FeedSettings> = _settings.asStateFlow()
 
+    private fun cleanPlaceholder(raw: String, marker: String): String {
+        val trimmed = raw.trim()
+        return if (trimmed.contains(marker)) "" else trimmed
+    }
+
     private fun readSettings(): FeedSettings {
         val lastSynced = prefs.getLong(KEY_LAST_SYNCED, -1L)
+        val defaultSiteUrl = BuildConfig.NEXT_PUBLIC_SITE_URL.trim()
+            .takeIf { it.isNotEmpty() && it != "http://localhost:3000" }
+            .orEmpty()
+        val defaultSupabaseUrl = cleanPlaceholder(BuildConfig.NEXT_PUBLIC_SUPABASE_URL, "your-project-ref")
+        val defaultSupabaseKey = cleanPlaceholder(BuildConfig.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY, "your-key-here")
+
         return FeedSettings(
             feedTitle = prefs.getString(KEY_FEED_TITLE, "My Link Feed") ?: "My Link Feed",
             feedVersion = prefs.getInt(KEY_FEED_VERSION, 1),
             avatarEmoji = prefs.getString(KEY_AVATAR_EMOJI, "🌿") ?: "🌿",
-            backendBaseUrl = prefs.getString(KEY_BACKEND_URL, com.example.BuildConfig.LINKLEAF_API_BASE_URL)
-                ?: com.example.BuildConfig.LINKLEAF_API_BASE_URL,
+            backendBaseUrl = prefs.getString(KEY_BACKEND_URL, defaultSiteUrl) ?: defaultSiteUrl,
+            supabaseUrl = prefs.getString(KEY_SUPABASE_URL, defaultSupabaseUrl) ?: defaultSupabaseUrl,
+            supabasePublishableKey = prefs.getString(KEY_SUPABASE_KEY, defaultSupabaseKey) ?: defaultSupabaseKey,
+            authUserId = prefs.getString(KEY_AUTH_USER_ID, null),
+            authEmail = prefs.getString(KEY_AUTH_EMAIL, null),
+            authAccessToken = prefs.getString(KEY_AUTH_ACCESS_TOKEN, null),
+            username = prefs.getString(KEY_USERNAME, null),
             lastSyncedEpochMillis = if (lastSynced >= 0L) lastSynced else null,
             lastSyncStatus = prefs.getString(KEY_LAST_SYNC_STATUS, null),
         )
@@ -38,6 +55,36 @@ class FeedSettingsStore(context: Context) {
     fun updateBackendUrl(url: String) {
         prefs.edit()
             .putString(KEY_BACKEND_URL, url.trim())
+            .apply()
+        _settings.value = readSettings()
+    }
+
+    fun updateSupabaseConfig(supabaseUrl: String, publishableKey: String) {
+        prefs.edit()
+            .putString(KEY_SUPABASE_URL, supabaseUrl.trim())
+            .putString(KEY_SUPABASE_KEY, publishableKey.trim())
+            .apply()
+        _settings.value = readSettings()
+    }
+
+    fun saveAuthSession(userId: String, email: String?, accessToken: String, username: String? = null) {
+        val editor = prefs.edit()
+            .putString(KEY_AUTH_USER_ID, userId)
+            .putString(KEY_AUTH_EMAIL, email)
+            .putString(KEY_AUTH_ACCESS_TOKEN, accessToken)
+        if (!username.isNullOrBlank()) {
+            editor.putString(KEY_USERNAME, username)
+        }
+        editor.apply()
+        _settings.value = readSettings()
+    }
+
+    fun clearAuthSession() {
+        prefs.edit()
+            .remove(KEY_AUTH_USER_ID)
+            .remove(KEY_AUTH_EMAIL)
+            .remove(KEY_AUTH_ACCESS_TOKEN)
+            .remove(KEY_USERNAME)
             .apply()
         _settings.value = readSettings()
     }
@@ -64,6 +111,12 @@ class FeedSettingsStore(context: Context) {
         private const val KEY_FEED_VERSION = "feed_version"
         private const val KEY_AVATAR_EMOJI = "avatar_emoji"
         private const val KEY_BACKEND_URL = "backend_base_url"
+        private const val KEY_SUPABASE_URL = "supabase_url"
+        private const val KEY_SUPABASE_KEY = "supabase_publishable_key"
+        private const val KEY_AUTH_USER_ID = "auth_user_id"
+        private const val KEY_AUTH_EMAIL = "auth_email"
+        private const val KEY_AUTH_ACCESS_TOKEN = "auth_access_token"
+        private const val KEY_USERNAME = "username"
         private const val KEY_LAST_SYNCED = "last_synced_epoch"
         private const val KEY_LAST_SYNC_STATUS = "last_sync_status"
     }

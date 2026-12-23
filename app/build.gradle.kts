@@ -20,11 +20,6 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-
-    val backendBaseUrl = (System.getenv("LINKLEAF_API_BASE_URL") ?: "")
-      .replace("\\", "\\\\")
-      .replace("\"", "\\\"")
-    buildConfigField("String", "LINKLEAF_API_BASE_URL", "\"$backendBaseUrl\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,

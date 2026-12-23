@@ -1,7 +1,16 @@
 package com.example.data.remote
 
-import com.example.data.FeedDto
-import com.example.data.LinkDto
+import com.example.data.ClickTrackRequest
+import com.example.data.ClickTrackResponse
+import com.example.data.IncrementClickRpcRequest
+import com.example.data.LinkPreviewMetaDto
+import com.example.data.LinkRowDto
+import com.example.data.ProfileDto
+import com.example.data.ProfileUpdateRequest
+import com.example.data.SocialLinkDto
+import com.example.data.SupabaseAuthRequest
+import com.example.data.SupabaseAuthResponse
+import com.example.data.UsernameCheckResponse
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import okhttp3.OkHttpClient
@@ -12,22 +21,133 @@ import retrofit2.converter.moshi.MoshiConverterFactory
 import retrofit2.http.Body
 import retrofit2.http.DELETE
 import retrofit2.http.GET
+import retrofit2.http.Header
+import retrofit2.http.PATCH
 import retrofit2.http.POST
 import retrofit2.http.Path
+import retrofit2.http.Query
 import java.util.concurrent.TimeUnit
 
 /**
- * Retrofit contract ready to align with any LinkLeaf HTTP backend exposing linkleaf.v1 JSON.
+ * Next.js App Router API routes from https://github.com/sahimplanet/Linkleaf:
+ * - GET  /api/username/check?u={username}
+ * - POST /api/links/{id}/click
+ * - GET  /api/link-preview?url={url}
  */
 interface LinkLeafApiService {
-    @GET("api/v1/feed")
-    suspend fun getFeed(): Response<FeedDto>
+    @GET("api/username/check")
+    suspend fun checkUsername(
+        @Query("u") username: String,
+    ): Response<UsernameCheckResponse>
 
-    @POST("api/v1/links")
-    suspend fun upsertLink(@Body link: LinkDto): Response<LinkDto>
+    @POST("api/links/{id}/click")
+    suspend fun trackLinkClick(
+        @Path("id") id: String,
+        @Body body: ClickTrackRequest = ClickTrackRequest(),
+    ): Response<ClickTrackResponse>
 
-    @DELETE("api/v1/links/{id}")
-    suspend fun deleteLink(@Path("id") id: String): Response<Unit>
+    @GET("api/link-preview")
+    suspend fun getLinkPreview(
+        @Query("url") url: String,
+    ): Response<LinkPreviewMetaDto>
+}
+
+/**
+ * Supabase Auth + PostgREST + RPC endpoints matching
+ * https://github.com/sahimplanet/Linkleaf/supabase/migrations/0001..0004
+ */
+interface SupabaseApiService {
+    @POST("auth/v1/signup")
+    suspend fun signUp(
+        @Header("apikey") apiKey: String,
+        @Body body: SupabaseAuthRequest,
+    ): Response<SupabaseAuthResponse>
+
+    @POST("auth/v1/token")
+    suspend fun signInWithPassword(
+        @Header("apikey") apiKey: String,
+        @Query("grant_type") grantType: String = "password",
+        @Body body: SupabaseAuthRequest,
+    ): Response<SupabaseAuthResponse>
+
+    @POST("auth/v1/logout")
+    suspend fun signOut(
+        @Header("apikey") apiKey: String,
+        @Header("Authorization") bearerToken: String,
+    ): Response<Unit>
+
+    @GET("rest/v1/profiles")
+    suspend fun getProfileById(
+        @Header("apikey") apiKey: String,
+        @Header("Authorization") bearerToken: String,
+        @Query("id") idFilter: String,
+        @Query("select") select: String = "*",
+    ): Response<List<ProfileDto>>
+
+    @GET("rest/v1/profiles")
+    suspend fun getPublicProfileByUsername(
+        @Header("apikey") apiKey: String,
+        @Query("username") usernameFilter: String,
+        @Query("select") select: String = "*",
+    ): Response<List<ProfileDto>>
+
+    @PATCH("rest/v1/profiles")
+    suspend fun updateProfile(
+        @Header("apikey") apiKey: String,
+        @Header("Authorization") bearerToken: String,
+        @Query("id") idFilter: String,
+        @Header("Prefer") prefer: String = "return=representation",
+        @Body body: ProfileUpdateRequest,
+    ): Response<List<ProfileDto>>
+
+    @GET("rest/v1/links")
+    suspend fun getLinks(
+        @Header("apikey") apiKey: String,
+        @Header("Authorization") bearerToken: String,
+        @Query("user_id") userIdFilter: String,
+        @Query("order") order: String = "position.asc",
+        @Query("select") select: String = "*",
+    ): Response<List<LinkRowDto>>
+
+    @GET("rest/v1/links")
+    suspend fun getPublicActiveLinks(
+        @Header("apikey") apiKey: String,
+        @Query("user_id") userIdFilter: String,
+        @Query("is_active") activeFilter: String = "eq.true",
+        @Query("order") order: String = "position.asc",
+        @Query("select") select: String = "*",
+    ): Response<List<LinkRowDto>>
+
+    @POST("rest/v1/links")
+    suspend fun upsertLinks(
+        @Header("apikey") apiKey: String,
+        @Header("Authorization") bearerToken: String,
+        @Header("Prefer") prefer: String = "resolution=merge-duplicates,return=representation",
+        @Body rows: List<LinkRowDto>,
+    ): Response<List<LinkRowDto>>
+
+    @DELETE("rest/v1/links")
+    suspend fun deleteLink(
+        @Header("apikey") apiKey: String,
+        @Header("Authorization") bearerToken: String,
+        @Query("id") idFilter: String,
+    ): Response<Unit>
+
+    @GET("rest/v1/social_links")
+    suspend fun getSocialLinks(
+        @Header("apikey") apiKey: String,
+        @Header("Authorization") bearerToken: String,
+        @Query("user_id") userIdFilter: String,
+        @Query("order") order: String = "position.asc",
+        @Query("select") select: String = "*",
+    ): Response<List<SocialLinkDto>>
+
+    @POST("rest/v1/rpc/increment_link_click")
+    suspend fun incrementLinkClick(
+        @Header("apikey") apiKey: String,
+        @Header("Authorization") bearerToken: String,
+        @Body body: IncrementClickRpcRequest,
+    ): Response<Unit>
 }
 
 object LinkLeafApiFactory {
@@ -35,32 +155,43 @@ object LinkLeafApiFactory {
         .addLast(KotlinJsonAdapterFactory())
         .build()
 
-    fun create(baseUrl: String): LinkLeafApiService {
-        val normalized = normalizeBaseUrl(baseUrl)
+    private fun buildClient(): OkHttpClient {
         val logging = HttpLoggingInterceptor().apply {
             level = HttpLoggingInterceptor.Level.BASIC
         }
-        val client = OkHttpClient.Builder()
+        return OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)
             .addInterceptor(logging)
             .build()
+    }
 
+    fun createWebApi(siteUrl: String): LinkLeafApiService {
         return Retrofit.Builder()
-            .baseUrl(normalized)
-            .client(client)
+            .baseUrl(normalizeBaseUrl(siteUrl))
+            .client(buildClient())
             .addConverterFactory(MoshiConverterFactory.create(moshi))
             .build()
             .create(LinkLeafApiService::class.java)
     }
 
+    fun createSupabaseApi(supabaseUrl: String): SupabaseApiService {
+        return Retrofit.Builder()
+            .baseUrl(normalizeBaseUrl(supabaseUrl))
+            .client(buildClient())
+            .addConverterFactory(MoshiConverterFactory.create(moshi))
+            .build()
+            .create(SupabaseApiService::class.java)
+    }
+
     fun normalizeBaseUrl(raw: String): String {
         val trimmed = raw.trim()
-        require(trimmed.startsWith("http://", ignoreCase = true) ||
-            trimmed.startsWith("https://", ignoreCase = true)
+        require(
+            trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true),
         ) {
-            "Backend URL must start with http:// or https://"
+            "URL must start with http:// or https://"
         }
         return if (trimmed.endsWith('/')) trimmed else "$trimmed/"
     }
