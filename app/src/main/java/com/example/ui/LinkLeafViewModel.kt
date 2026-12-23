@@ -1,0 +1,270 @@
+package com.example.ui
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.DomainSummary
+import com.example.data.FeedSettings
+import com.example.data.LinkItem
+import com.example.data.LinkLeafRepository
+import com.example.data.SortOrder
+import com.example.data.SyncState
+import com.example.data.TagSummary
+import com.example.data.UrlHelper
+import com.example.data.local.FeedSettingsStore
+import com.example.data.local.LinkLeafDatabase
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+enum class AppDestination {
+    FEED,
+    TAGS,
+    SYNC,
+}
+
+data class LinkLeafUiState(
+    val allLinks: List<LinkItem> = emptyList(),
+    val filteredLinks: List<LinkItem> = emptyList(),
+    val tagSummaries: List<TagSummary> = emptyList(),
+    val domainSummaries: List<DomainSummary> = emptyList(),
+    val selectedTag: String? = null,
+    val searchQuery: String = "",
+    val sortOrder: SortOrder = SortOrder.NEWEST,
+    val settings: FeedSettings = FeedSettings(),
+    val syncState: SyncState = SyncState.Idle,
+)
+
+class LinkLeafViewModel(application: Application) : AndroidViewModel(application) {
+    private val database = LinkLeafDatabase.getInstance(application)
+    private val settingsStore = FeedSettingsStore(application)
+    private val repository = LinkLeafRepository(database.linkDao(), settingsStore)
+
+    private val _selectedTag = MutableStateFlow<String?>(null)
+    private val _searchQuery = MutableStateFlow("")
+    private val _sortOrder = MutableStateFlow(SortOrder.NEWEST)
+    private val _syncState = MutableStateFlow<SyncState>(SyncState.Idle)
+
+    private val _events = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val events: SharedFlow<String> = _events.asSharedFlow()
+
+    private val _currentTab = MutableStateFlow(AppDestination.FEED)
+    val currentTab: StateFlow<AppDestination> = _currentTab.asStateFlow()
+
+    val uiState: StateFlow<LinkLeafUiState> = combine(
+        repository.links,
+        _selectedTag,
+        _searchQuery,
+        _sortOrder,
+        repository.settings,
+    ) { allLinks, selectedTag, query, sortOrder, settings ->
+        val normalizedQuery = query.trim().lowercase()
+        val activeTag = selectedTag?.takeIf { tag ->
+            allLinks.any { it.tags.contains(tag) }
+        }
+
+        val filtered = allLinks
+            .filter { link ->
+                val matchesTag = activeTag == null || link.tags.contains(activeTag)
+                val matchesQuery = normalizedQuery.isEmpty() ||
+                    link.title.lowercase().contains(normalizedQuery) ||
+                    link.url.lowercase().contains(normalizedQuery) ||
+                    (link.summary?.lowercase()?.contains(normalizedQuery) == true) ||
+                    link.tags.any { it.contains(normalizedQuery) } ||
+                    (link.viaUrl?.lowercase()?.contains(normalizedQuery) == true)
+                matchesTag && matchesQuery
+            }
+            .let { list ->
+                when (sortOrder) {
+                    SortOrder.NEWEST -> list.sortedByDescending { it.timestampEpochMillis }
+                    SortOrder.OLDEST -> list.sortedBy { it.timestampEpochMillis }
+                    SortOrder.TITLE -> list.sortedBy { it.title.lowercase() }
+                }
+            }
+
+        val tagCounts = allLinks
+            .flatMap { it.tags }
+            .groupingBy { it }
+            .eachCount()
+            .entries
+            .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
+            .map { TagSummary(it.key, it.value) }
+
+        val domainCounts = allLinks
+            .map { it.domain.lowercase() }
+            .groupingBy { it }
+            .eachCount()
+            .entries
+            .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
+            .map { DomainSummary(it.key, it.value) }
+
+        LinkLeafUiState(
+            allLinks = allLinks,
+            filteredLinks = filtered,
+            tagSummaries = tagCounts,
+            domainSummaries = domainCounts,
+            selectedTag = activeTag,
+            searchQuery = query,
+            sortOrder = sortOrder,
+            settings = settings,
+            syncState = _syncState.value,
+        )
+    }.combine(_syncState) { state, sync ->
+        state.copy(syncState = sync)
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = LinkLeafUiState(settings = settingsStore.settings.value),
+    )
+
+    fun selectTab(tab: AppDestination) {
+        _currentTab.value = tab
+    }
+
+    fun openFeedWithTag(tag: String) {
+        _selectedTag.value = tag
+        _currentTab.value = AppDestination.FEED
+    }
+
+    fun selectTag(tag: String?) {
+        _selectedTag.value = if (_selectedTag.value == tag) null else tag
+    }
+
+    fun updateSearchQuery(query: String) {
+        _searchQuery.value = query
+    }
+
+    fun updateSortOrder(order: SortOrder) {
+        _sortOrder.value = order
+    }
+
+    fun saveLink(
+        existingId: String?,
+        title: String,
+        url: String,
+        summary: String,
+        tagsCsv: String,
+        viaUrl: String,
+        existingTimestamp: Long?,
+    ) {
+        viewModelScope.launch {
+            val normalizedUrl = UrlHelper.normalizeUrl(url)
+            val normalizedVia = viaUrl.trim().takeIf { it.isNotEmpty() }?.let { UrlHelper.normalizeUrl(it) }
+            val item = LinkItem(
+                id = existingId ?: UrlHelper.generateId(),
+                title = title.trim(),
+                url = normalizedUrl,
+                timestampEpochMillis = existingTimestamp ?: System.currentTimeMillis(),
+                summary = summary.trim().takeIf { it.isNotEmpty() },
+                tags = UrlHelper.parseTagsCsv(tagsCsv),
+                viaUrl = normalizedVia,
+            )
+            repository.saveLink(item)
+            _events.emit(if (existingId == null) "Link saved to feed." else "Link updated.")
+        }
+    }
+
+    fun deleteLink(id: String) {
+        viewModelScope.launch {
+            repository.deleteLink(id)
+            _events.emit("Link removed.")
+        }
+    }
+
+    fun clearAllLinks() {
+        viewModelScope.launch {
+            repository.clearAllLinks()
+            _selectedTag.value = null
+            _events.emit("All local links cleared.")
+        }
+    }
+
+    fun updateAvatarEmoji(emoji: String) {
+        repository.updateAvatarEmoji(emoji)
+    }
+
+    fun updateProfile(feedTitle: String, avatarEmoji: String) {
+        repository.updateProfile(feedTitle, avatarEmoji)
+        viewModelScope.launch {
+            _events.emit("Feed profile updated.")
+        }
+    }
+
+    fun saveBackendUrl(url: String) {
+        repository.updateBackendUrl(url)
+        viewModelScope.launch {
+            _events.emit("Backend URL saved.")
+        }
+    }
+
+    fun importJsonContent(rawJson: String) {
+        viewModelScope.launch {
+            repository.importFeedJson(rawJson)
+                .onSuccess { count ->
+                    _events.emit("Imported $count link(s) from linkleaf.v1 JSON.")
+                }
+                .onFailure { err ->
+                    _events.emit("Import failed: ${err.localizedMessage ?: "Invalid JSON"}")
+                }
+        }
+    }
+
+    suspend fun getExportJson(): String = repository.exportFeedJson()
+
+    suspend fun getExportMarkdown(): String = repository.exportFeedMarkdown()
+
+    fun pullFromBackend(rawUrl: String) {
+        val url = rawUrl.trim()
+        if (!UrlHelper.isValidHttpUrl(url)) {
+            _syncState.value = SyncState.Error("Enter a valid http:// or https:// backend URL.")
+            return
+        }
+        viewModelScope.launch {
+            _syncState.value = SyncState.Running("Pulling feed from backend…")
+            repository.pullFromBackend(url)
+                .onSuccess { count ->
+                    val msg = "Pulled $count link(s) from backend."
+                    _syncState.value = SyncState.Success(msg)
+                    _events.emit(msg)
+                }
+                .onFailure { err ->
+                    val msg = err.localizedMessage ?: "Unable to reach backend."
+                    _syncState.value = SyncState.Error(msg)
+                    _events.emit("Sync failed: $msg")
+                }
+        }
+    }
+
+    fun pushToBackend(rawUrl: String) {
+        val url = rawUrl.trim()
+        if (!UrlHelper.isValidHttpUrl(url)) {
+            _syncState.value = SyncState.Error("Enter a valid http:// or https:// backend URL.")
+            return
+        }
+        viewModelScope.launch {
+            _syncState.value = SyncState.Running("Pushing local links to backend…")
+            repository.pushToBackend(url)
+                .onSuccess { count ->
+                    val msg = "Pushed $count link(s) to backend."
+                    _syncState.value = SyncState.Success(msg)
+                    _events.emit(msg)
+                }
+                .onFailure { err ->
+                    val msg = err.localizedMessage ?: "Unable to push to backend."
+                    _syncState.value = SyncState.Error(msg)
+                    _events.emit("Push failed: $msg")
+                }
+        }
+    }
+
+    fun clearSyncBanner() {
+        _syncState.value = SyncState.Idle
+    }
+}

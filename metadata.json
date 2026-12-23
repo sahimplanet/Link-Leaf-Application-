@@ -1,0 +1,6 @@
+{
+  "name": "LinkLeaf",
+  "description": "Personal link feed manager aligned to the linkleaf.v1 schema with local storage, JSON/Markdown import-export, and configurable backend sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
